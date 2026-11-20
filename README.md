@@ -117,7 +117,26 @@ node that declares `sleep_s` (or `sleep_ms`) is served by latency injection alon
 as in the paper's experiments, and never contacts its `url`. A graph-level `loops` entry
 (e.g. `{nodes: [writer, critic], max_iterations: 3}`) unrolls a bounded loop into
 a static DAG; edges that point backwards in the listed order link each iteration
-to the next.
+to the next, and every operator of an iteration waits for the whole previous
+iteration of the same query. An `exit_when` entry (`{node, output, equals | regex}`)
+lets a query leave the loop after the iteration in which the condition holds: its
+remaining iterations are skipped and the loop's outputs pass through to the
+operators after the loop. `expected_continue: [p1, p2, ...]` tells the planner which
+fraction of the queries is expected to continue after iteration k, so later
+iterations are costed with that many active queries (`HALO_LOOP_PLAN=n` costs every
+iteration with the whole batch). `templates/exps/e3_finewiki_factcheck_loop.yaml`
+is a complete example.
+
+Every LLM operator is sent as the standard two-message chat request: the system
+prompt, and a user message with one `[Input::name]` block per input and one
+`[DB::query]` block per SQL result of the operator's own `db_queries`. Halo renders
+it with the model's chat template exactly as vLLM's OpenAI-compatible server
+(`vllm serve`) renders a `/v1/chat/completions` request (Qwen3: the Hugging Face
+template; gpt-oss: the harmony format), applies the same sampling defaults
+(temperature 0.2, top_p 0.9, max_tokens 1024; fields the request does not set come
+from the model's `generation_config`), and parses the reply as the endpoint's
+`message.content` (gpt-oss: the final channel). A workflow therefore sees the same
+prompts under Halo as under a framework that calls `vllm serve`.
 
 2. Parse the graph, build an optimized execution plan, and run a batch:
 ```python
@@ -128,26 +147,42 @@ graph = GraphTemplateParser("templates/example_chain.yaml").parse()
 
 # 2) Optimize: a single-pass DP picks node order, worker placement, and query
 #    order, tracking model/cache reuse. scheduler_mode also accepts
-#    "rr_topo", "random_topo", "greedy", "minswitch", "milp", or "auto".
+#    "rr_topo", "random_topo", "greedy", "milp", or "auto" (the same as "dp").
 optimizer = GraphOptimizer(num_gpus=2, scheduler_mode="dp", plan_mode="default")
 plan = optimizer.build_plan(graph, sample_contexts=[{"user_query": "What is a machine learning system?"}])
 
 # 3) Execute the plan over a batch of queries (one context dict per query)
 queries = ["What is a machine learning system?", "Explain prefix caching."]
-processor = MultiProcessGraphProcessor(persistent_workers=True)
+processor = MultiProcessGraphProcessor(persistent_workers=True, max_batch_size=256)
 results = processor.run_batch(plan, graph, [{"user_query": q} for q in queries])
 processor.close()
 
 for q, ctx in zip(queries, results):
     print(q, "->", ctx.get("final_answer"))
 ```
-For online serving, `StreamingSession(optimizer, processor)` buffers submitted
-queries (`submit(graph, context)`) and `flush()` runs them in single-template
-mini-batches, re-optimizing at every mini-batch boundary.
-`MultiProcessGraphProcessor(max_batch_size="auto")` splits each operator's
-instances into two micro-batches. `max_tool_inflight=k` applies backpressure: at
-most `k` query instances are in flight per CPU (tool) worker, and further ready
-tool tasks wait in the scheduler until the backend drains (off by default).
+`max_batch_size` is the micro-batch: how many instances of an operator the
+Processor dispatches at a time (default 32; the paper's runs use 256).
+`max_tool_inflight=k` applies backpressure: at most `k` query instances are in
+flight per CPU (tool) worker, and further ready tool tasks wait in the scheduler
+until the backend drains (off by default).
+
+The paper's runs also switch on four runtime mechanisms of the Processor through
+environment variables (all off by default):
+
+| Variable | Effect |
+|---|---|
+| `HALO_GPU_STREAMING=1` | GPU workers run a streaming vLLM engine: requests enter the engine as they become ready and results return per instance |
+| `HALO_TAIL_STEAL=1` | when an operator's last instances are queued on a busy GPU, an idle GPU takes some of them if the estimated gain covers a model load |
+| `HALO_STEAL_BLOCKED=1` | a GPU whose next planned operator still waits on upstream work may steal as well |
+| `HALO_GPU_AUTO=1` | with streaming, each engine holds at most one micro-batch of instances and is refilled in plan order |
+
+The cost model's constants can be overridden the same way: the model-load time is
+`HALO_COST_MODEL_INIT_FIXED_SEC + HALO_COST_MODEL_INIT_SEC_PER_B * |m|` (defaults
+15.8 s and 0.70 s per billion parameters, measured on H200 GPUs; a first load on an
+empty GPU costs `HALO_COST_MODEL_INIT_FIRST_FACTOR` = 0.5 of that), and `HALO_RHO`
+(0.9) discounts an LLM operator that runs right after its parent on the worker that
+holds its model. `scripts/batch_inference.py` runs a template end to end with these
+settings (`--max-batch-size 256 --db-concurrency 64` by default).
 
 `build_plan` (planning) runs on CPU; `run_batch` (execution) needs the GPUs and
 model weights for the `vllm`/`sglang` nodes. With `plan_mode="profiled"` and `db_queries`
@@ -157,7 +192,7 @@ contexts and timed; the DP planner uses the mean latency as their cost.
 
 ## Evaluation workloads
 `templates/exps/` holds the paper's six evaluation templates (W1–W6) over IMDb,
-FineWiki, and TPC-H. Their HTTP operators call a local mock API,
+FineWiki, and TPC-H, and the refinement loop with early exit (E3) over FineWiki. Their HTTP operators call a local mock API,
 `scripts/mock_api.py`, which answers from the same Postgres databases; see
 [`templates/exps/README.md`](templates/exps/README.md) for the data setup, the
 operators, and how to run a template.

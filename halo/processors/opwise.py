@@ -2,13 +2,13 @@ from __future__ import annotations
 
 import multiprocessing as mp
 import os
-import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, MutableMapping, Sequence
 
 from .. import metrics
+from ..loops import build_loop_plan, exit_holds
 from ..models import ExecutionPlan, GraphSpec, Node, is_llm_engine, llm_model_key
-from ..monitoring import ProgressMonitor, start_progress_monitor, start_system_monitor
+from ..monitoring import ProgressMonitor, start_progress_monitor
 from ..worker import ResultMessage, TaskMessage, engine_config, worker_process_loop
 from .base import BaseGraphProcessor, count_progress_nodes, is_progress_node
 
@@ -39,6 +39,8 @@ class OpwiseGraphProcessor(BaseGraphProcessor):
         if self.parallel_mode not in ("tensor", "dp"):
             raise ValueError(f"Unsupported opwise parallel mode: {self.parallel_mode}")
         self.parallel_size = parallel_size
+        # Early-exit loops of the last batch: loop id -> rounds executed by each query instance.
+        self.loop_rounds: Dict[str, List[int]] = {}
 
     def run(
         self,
@@ -59,7 +61,6 @@ class OpwiseGraphProcessor(BaseGraphProcessor):
             return []
 
         self._begin_batch(plan)
-        monitor = start_system_monitor(graph.name)
         progress_monitor = start_progress_monitor(
             graph.name,
             total_units=len(initial_inputs_list) * count_progress_nodes(plan, graph),
@@ -70,16 +71,28 @@ class OpwiseGraphProcessor(BaseGraphProcessor):
                 dp_pool = self._start_dp_workers()
             topo_order = self._compute_topo_order(plan)
             contexts: List[Dict[str, Any]] = [dict(inputs) for inputs in initial_inputs_list]
+            # Early-exit loops (halo.loops): an operator of iteration k runs only on the
+            # instances that have not exited after an earlier iteration.
+            loop_plan = build_loop_plan(graph, topo_order)
+            loop_exit_iter: Dict[tuple[int, str], int] = {}
+            self.loop_rounds = {}
 
             for node_id in topo_order:
                 node = graph.nodes.get(node_id)
                 if node is None:
                     raise RuntimeError(f"Node '{node_id}' not found in graph.")
 
-                start_time = time.perf_counter()
+                active_idx = list(range(len(contexts)))
+                if loop_plan is not None and node_id in loop_plan.node_iter:
+                    lid, it = loop_plan.node_iter[node_id]
+                    active_idx = [i for i in active_idx if loop_exit_iter.get((i, lid), it) >= it]
+                    if not active_idx:
+                        continue  # every instance exited: nothing is dispatched, no model is loaded
+                node_ctxs = [contexts[i] for i in active_idx]
+
                 if node.type == "input":
                     outputs_list = []
-                    for ctx in contexts:
+                    for ctx in node_ctxs:
                         outputs = {}
                         for name in node.outputs:
                             if name not in ctx:
@@ -90,16 +103,16 @@ class OpwiseGraphProcessor(BaseGraphProcessor):
                         outputs_list.append(outputs)
                     stats = {}
                 elif node.type == "processor":
-                    outputs_list = self.processor_executor.execute_batch(node, contexts)
+                    outputs_list = self.processor_executor.execute_batch(node, node_ctxs)
                     stats = self.processor_executor.consume_stats()
                 elif is_llm_engine(node.engine):
-                    print(f"Executing {node.engine.upper()} node {node.id} with batch size {len(contexts)}")
+                    print(f"Executing {node.engine.upper()} node {node.id} with batch size {len(node_ctxs)}")
                     node_model = llm_model_key(node) or ""
                     if dp_pool is not None:
                         self._configure_dp_model(dp_pool, node)
                         outputs_list, stats = self._execute_vllm_data_parallel(
                             node,
-                            contexts,
+                            node_ctxs,
                             dp_pool,
                             progress_monitor=progress_monitor,
                         )
@@ -111,41 +124,51 @@ class OpwiseGraphProcessor(BaseGraphProcessor):
                             self.current_model = node_model
                         outputs_list, stats = self._execute_vllm_with_limit(
                             node,
-                            contexts,
+                            node_ctxs,
                             progress_monitor=progress_monitor,
                         )
                 elif node.engine == "db":
-                    print(f"Executing DB node {node.id} with batch size {len(contexts)}")
-                    outputs_list = self.db_node_executor.execute_batch(node, contexts)
+                    print(f"Executing DB node {node.id} with batch size {len(node_ctxs)}")
+                    outputs_list = self.db_node_executor.execute_batch(node, node_ctxs)
                     stats = self.db_node_executor.consume_stats()
                 elif node.engine == "http":
-                    print(f"Executing HTTP node {node.id} with batch size {len(contexts)}")
-                    outputs_list = self.http_executor.execute_batch(node, contexts)
+                    print(f"Executing HTTP node {node.id} with batch size {len(node_ctxs)}")
+                    outputs_list = self.http_executor.execute_batch(node, node_ctxs)
                     stats = self.http_executor.consume_stats()
                 elif node.engine == "noop":
-                    outputs_list = [{name: ctx.get(name) for name in node.outputs} for ctx in contexts]
+                    outputs_list = [{name: ctx.get(name) for name in node.outputs} for ctx in node_ctxs]
                     stats = {}
                 else:
                     raise RuntimeError(f"Unsupported node: engine={node.engine}, type={node.type}")
-                total_time = time.perf_counter() - start_time
 
                 self._record_worker_metrics(stats)
-                self._record_node_metrics(node, total_time=total_time, stats=stats, count=len(contexts))
                 if progress_monitor and is_progress_node(node) and not is_llm_engine(node.engine):
-                    progress_monitor.record(len(contexts))
+                    progress_monitor.record(len(node_ctxs))
 
-                for i, outputs in enumerate(outputs_list):
+                for i, outputs in zip(active_idx, outputs_list):
                     if outputs:
                         contexts[i].update(outputs)
+                if loop_plan is not None and node_id in loop_plan.exits:
+                    lid, it, spec = loop_plan.exits[node_id]
+                    for i in active_idx:
+                        if (i, lid) not in loop_exit_iter and exit_holds(spec, contexts[i]):
+                            loop_exit_iter[(i, lid)] = it
 
+
+            if loop_plan is not None:
+                bounds: Dict[str, int] = {}
+                for (lid, it) in loop_plan.iter_nodes:
+                    bounds[lid] = max(bounds.get(lid, 0), it + 1)
+                for lid, bound in bounds.items():
+                    self.loop_rounds[lid] = [
+                        loop_exit_iter.get((i, lid), bound - 1) + 1 for i in range(len(contexts))
+                    ]
             return contexts
         finally:
             if dp_pool is not None:
                 self._stop_dp_workers(dp_pool)
             if progress_monitor:
                 progress_monitor.stop()
-            if monitor:
-                monitor.stop()
 
     def _normalize_max_batch_size(self, max_batch_size: int | None) -> int | None:
         if max_batch_size is None:

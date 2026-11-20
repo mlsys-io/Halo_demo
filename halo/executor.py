@@ -1,9 +1,14 @@
 from __future__ import annotations
 
+import contextvars
 import copy
+import hashlib
+import heapq
+import itertools
 import json
+import os
 import random
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 import threading
 from datetime import date, datetime
@@ -14,12 +19,14 @@ import urllib.request
 from typing import Any, Callable, Dict, List, Mapping, Sequence
 from decimal import Decimal
 from collections import OrderedDict
-from functools import lru_cache
+from contextlib import contextmanager, nullcontext
+from functools import lru_cache, partial
 
 from . import metrics
-from .db import DatabaseExecutor, MissingQueryInputs, PostgresDatabaseExecutor, PostgresPlanExplainer, resolve_query_parameters
-from .engines import EngineProvider
+from .db import DatabaseExecutor, MissingQueryInputs, PostgresDatabaseExecutor, resolve_query_parameters
+from .engines import ChatPrompt, EngineProvider, render_chat_prompt
 from .models import DBQuery, ExecutionPlan, GraphSpec, Node, is_llm_engine
+from .parser import SQL_INPUTS_KEY
 from .utils import (
     HTTP_LATENCY_KEYS,
     HTTP_PADDED_LATENCY_KEYS,
@@ -71,6 +78,182 @@ class ExecutionStats:
         }
 
 
+# Stats of the task running in this context; pool threads inherit it through
+# ``_submit``. Unset, executors record into their own shared stats (serial use).
+_TASK_STATS: "contextvars.ContextVar[ExecutionStats | None]" = contextvars.ContextVar(
+    "halo_task_stats", default=None
+)
+
+
+@contextmanager
+def task_stats():
+    """Collect the stats of one task, even while other tasks run concurrently."""
+    stats = ExecutionStats()
+    token = _TASK_STATS.set(stats)
+    try:
+        yield stats
+    finally:
+        _TASK_STATS.reset(token)
+
+
+# Dispatch priority of the CPU task being executed (see ``TaskMessage.priority``); read by
+# ``_PriorityPool.submit`` so that statements and calls queue by their task's priority.
+_TASK_PRIORITY: contextvars.ContextVar[tuple | None] = contextvars.ContextVar("halo_task_priority", default=None)
+
+
+@contextmanager
+def task_priority(priority: tuple | None):
+    """Run the enclosed submissions to a ``_PriorityPool`` at ``priority`` (smaller first)."""
+    token = _TASK_PRIORITY.set(priority)
+    try:
+        yield
+    finally:
+        _TASK_PRIORITY.reset(token)
+
+
+# Generator of the call being sampled (see ``HTTPNodeExecutor.deterministic_latency``); None: the global one.
+_LATENCY_RNG: "contextvars.ContextVar[random.Random | None]" = contextvars.ContextVar("halo_latency_rng", default=None)
+
+
+class _PriorityPool:
+    """Thread pool that starts queued work best-priority-first (FIFO within a priority).
+
+    Same ``submit`` as ``ThreadPoolExecutor``. The priority is the submitting task's
+    (``task_priority``); work submitted outside any task has the lowest priority. Used
+    by a CPU worker that runs tasks concurrently, so that a task's statements or calls
+    do not queue behind lower-priority ones already waiting. Running work is not preempted.
+    """
+
+    def __init__(self, max_workers: int) -> None:
+        self._max = max(1, int(max_workers))
+        self._heap: List[tuple] = []
+        self._cv = threading.Condition()
+        self._seq = itertools.count()
+        self._threads = 0
+        self._idle = 0
+        self._closed = False
+        self._workers: List[threading.Thread] = []
+
+    def submit(self, fn: Callable[..., Any], *args: Any) -> Future:
+        future: Future = Future()
+        key = _TASK_PRIORITY.get() or (float("inf"),)
+        with self._cv:
+            if self._closed:
+                raise RuntimeError("cannot schedule new work after shutdown")
+            heapq.heappush(self._heap, (key, next(self._seq), future, fn, args))
+            if len(self._heap) > self._idle and self._threads < self._max:
+                self._threads += 1
+                worker = threading.Thread(target=self._work, daemon=True, name="halo-prio-pool")
+                self._workers.append(worker)
+                worker.start()
+            self._cv.notify()
+        return future
+
+    def shutdown(self, wait: bool = True) -> None:
+        """Stop accepting work; the threads end once the queue is drained (``wait``
+        joins them). Idempotent."""
+        with self._cv:
+            self._closed = True
+            self._cv.notify_all()
+            workers = list(self._workers)
+        if wait:
+            for worker in workers:
+                worker.join()
+
+    def _work(self) -> None:
+        while True:
+            with self._cv:
+                while not self._heap:
+                    if self._closed:
+                        return
+                    self._idle += 1
+                    self._cv.wait()
+                    self._idle -= 1
+                _, _, future, fn, args = heapq.heappop(self._heap)
+            if not future.set_running_or_notify_cancel():
+                continue
+            try:
+                future.set_result(fn(*args))
+            except BaseException as exc:
+                future.set_exception(exc)
+
+
+def _submit(pool: "ThreadPoolExecutor | _PriorityPool", fn: Callable[..., Any], *args: Any):
+    """``pool.submit`` that keeps the caller's task stats in the pool thread."""
+    return pool.submit(contextvars.copy_context().run, fn, *args)
+
+
+def _held(slots: "threading.BoundedSemaphore | None"):
+    """``slots`` as a context manager; ``None`` (no bound) holds nothing."""
+    return nullcontext() if slots is None else slots
+
+
+class _Flight:
+    """One execution in progress, shared by every requester of its key.
+
+    ``generation`` is the write generation (see ``WriteGeneration``) read when the
+    execution started: a requester whose own generation is newer must not join it.
+    """
+
+    __slots__ = ("_done", "_result", "_error", "generation")
+
+    def __init__(self, generation: int = 0) -> None:
+        self.generation = generation
+        self._done = threading.Event()
+        self._result: Any = None
+        self._error: BaseException | None = None
+
+    def finish(self, result: Any, error: BaseException | None) -> None:
+        self._result, self._error = result, error
+        self._done.set()
+
+    def wait(self) -> Any:
+        self._done.wait()
+        if self._error is not None:
+            raise self._error
+        return self._result
+
+
+def _run_owned(
+    jobs: Mapping[Any, Callable[[], Any]],
+    pool: "ThreadPoolExecutor | _PriorityPool | None",
+    settle: Callable[[Any, Any, BaseException | None], None],
+) -> None:
+    """Run the jobs (on ``pool`` if several) and call ``settle(key, result, error)`` once
+    per job as it completes, so no waiter is left behind. Raises the first error."""
+    first_error: BaseException | None = None
+
+    def done(key: Any, result: Any, error: BaseException | None) -> None:
+        nonlocal first_error
+        settle(key, result, error)
+        if error is not None and first_error is None:
+            first_error = error
+
+    futures = {}
+    for key, job in jobs.items():
+        if pool is not None and len(jobs) > 1:
+            try:
+                futures[_submit(pool, job)] = key
+            except BaseException as exc:
+                done(key, None, exc)
+            continue
+        try:
+            result = job()
+        except BaseException as exc:
+            done(key, None, exc)
+        else:
+            done(key, result, None)
+    for future in as_completed(futures):
+        try:
+            result = future.result()
+        except BaseException as exc:
+            done(futures[future], None, exc)
+        else:
+            done(futures[future], result, None)
+    if first_error is not None:
+        raise first_error
+
+
 _COALESCE_CACHE_SIZE = 1024
 
 
@@ -110,32 +293,49 @@ class BatchMemo:
     batch, and an entry computed before a later SQL write is dropped.
     """
 
-    __slots__ = ("_entries", "_lock")
+    __slots__ = ("_entries", "_inflight", "_lock")
 
     def __init__(self) -> None:
         self._entries: Dict[tuple[str, str | None], tuple[int, Any]] = {}
+        self._inflight: Dict[tuple[str, str | None], _Flight] = {}
         self._lock = threading.Lock()
 
     def reset(self) -> None:
         with self._lock:
             self._entries.clear()
 
-    def get(self, key: tuple[str, str | None]) -> Any:
-        """The memoized result, or ``MISSING`` if absent or cached before the last write."""
-        generation = WRITE_GENERATION.current()
+    def get_or_compute(self, key: tuple[str, str | None], compute: Callable[[], tuple[Any, bool]]) -> Any:
+        """The memoized result, else ``compute()`` run once however many micro-batches
+        ask concurrently. ``compute`` returns ``(result, memoize)``; a failure reaches
+        every waiter and leaves nothing behind."""
         with self._lock:
+            generation = WRITE_GENERATION.current()
             entry = self._entries.get(key)
-            if entry is None:
-                return MISSING
-            if entry[0] < generation:
-                del self._entries[key]
-                return MISSING
-            return entry[1]
-
-    def put(self, key: tuple[str, str | None], result: Any, generation: int) -> None:
-        """Keep ``result``, computed after reading write generation ``generation``."""
+            if entry is not None and entry[0] >= generation:
+                return entry[1]
+            flight = self._inflight.get(key)
+            # A flight that started before a later write is not joined: start our own.
+            owner = flight is None or flight.generation < generation
+            if owner:
+                flight = self._inflight[key] = _Flight(generation)
+        if not owner:
+            return flight.wait()
+        result, memoize, error = None, False, None
+        try:
+            result, memoize = compute()
+        except BaseException as exc:
+            error = exc
         with self._lock:
-            self._entries[key] = (generation, result)
+            if memoize:
+                current = self._entries.get(key)
+                if current is None or current[0] <= generation:  # never replace a fresher entry
+                    self._entries[key] = (generation, result)
+            if self._inflight.get(key) is flight:
+                del self._inflight[key]
+        flight.finish(result, error)
+        if error is not None:
+            raise error
+        return result
 
 
 @dataclass(slots=True)
@@ -144,6 +344,7 @@ class _BaseExecutor:
     _stats_lock: threading.Lock = field(init=False, repr=False)
     # (spec, signature) -> (write generation, result); see WriteGeneration.
     _coalesce_cache: "OrderedDict[tuple[str, str], tuple[int, Dict[str, Any]]]" = field(init=False, repr=False)
+    _coalesce_inflight: Dict[tuple[str, str], _Flight] = field(init=False, repr=False)
     # Template-level operators of the bound plan, and the batch memo that serves them.
     _template_ops: frozenset[tuple[str, str | None]] = field(init=False, repr=False)
     _batch_memo: BatchMemo | None = field(init=False, repr=False)
@@ -152,8 +353,16 @@ class _BaseExecutor:
         self._stats = ExecutionStats()
         self._stats_lock = threading.Lock()
         self._coalesce_cache = OrderedDict()
+        self._coalesce_inflight = {}
         self._template_ops = frozenset()
         self._batch_memo = None
+
+    def close(self) -> None:
+        """Release the worker threads of the executor's pool (a pool-less executor runs inline)."""
+        pool = getattr(self, "_thread_pool", None)
+        if pool is not None:
+            self._thread_pool = None
+            pool.shutdown(wait=True)
 
     def bind_plan(self, plan: ExecutionPlan, batch_memo: BatchMemo | None) -> None:
         """Apply ``plan``'s compile-time decisions: its template-level operators run
@@ -167,8 +376,15 @@ class _BaseExecutor:
             self._coalesce_cache.clear()
 
     def _begin_execution(self) -> None:
+        if _TASK_STATS.get() is not None:
+            return  # per-task stats start empty; the shared ones are not in use
         with self._stats_lock:
             self._stats.clear()
+
+    def _current_stats(self) -> ExecutionStats:
+        """Stats of the running task, else the executor's own (serial use)."""
+        stats = _TASK_STATS.get()
+        return self._stats if stats is None else stats
 
     def consume_stats(self) -> Dict[str, Any]:
         with self._stats_lock:
@@ -180,30 +396,34 @@ class _BaseExecutor:
         if elapsed < 0:
             elapsed = 0.0
         with self._stats_lock:
-            self._stats.db_time += elapsed
-            self._stats.db_calls += count
+            stats = self._current_stats()
+            stats.db_time += elapsed
+            stats.db_calls += count
 
     def _record_api_time(self, elapsed: float, count: int = 1) -> None:
         if elapsed < 0:
             elapsed = 0.0
         with self._stats_lock:
-            self._stats.api_time += elapsed
-            self._stats.api_calls += count
+            stats = self._current_stats()
+            stats.api_time += elapsed
+            stats.api_calls += count
 
     def _record_llm_time(self, elapsed: float, prompt_count: int = 0, call_count: int = 1) -> None:
         if elapsed < 0:
             elapsed = 0.0
         with self._stats_lock:
-            self._stats.llm_time += elapsed
-            self._stats.llm_calls += call_count
-            self._stats.llm_prompts += prompt_count
+            stats = self._current_stats()
+            stats.llm_time += elapsed
+            stats.llm_calls += call_count
+            stats.llm_prompts += prompt_count
 
     def _record_model_init_time(self, elapsed: float, count: int = 1) -> None:
         if elapsed < 0:
             elapsed = 0.0
         with self._stats_lock:
-            self._stats.model_init_time += elapsed
-            self._stats.model_init_calls += count
+            stats = self._current_stats()
+            stats.model_init_time += elapsed
+            stats.model_init_calls += count
 
     def _execute_coalesced(
         self,
@@ -219,36 +439,49 @@ class _BaseExecutor:
         side-effect free); every context receives its own deep copy. Results are
         also kept in a bounded cache so identical calls in later micro-batches
         reuse them until a SQL write flushes them; keys include the operator's
-        full specification.
+        full specification. A call another task is already running is awaited,
+        not repeated (and fails with it).
         """
         spec = _node_fingerprint(node)
         signatures = [(spec, signature_fn(node, ctx)) for ctx in contexts]
         results: Dict[tuple[str, str], Dict[str, Any]] = {}
         owner: Dict[tuple[str, str], int] = {}
-        generation = WRITE_GENERATION.current()
+        waiting: Dict[tuple[str, str], _Flight] = {}
+        flights: Dict[tuple[str, str], _Flight] = {}
         with self._stats_lock:
+            generation = WRITE_GENERATION.current()
             for idx, sig in enumerate(signatures):
-                if sig in results or sig in owner:
+                if sig in results or sig in owner or sig in waiting:
                     continue
                 cached = self._coalesce_cache.get(sig)
+                running = self._coalesce_inflight.get(sig)
                 if cached is not None and cached[0] >= generation:
                     self._coalesce_cache.move_to_end(sig)
                     results[sig] = cached[1]
-                else:  # not cached, or cached before a later write
+                elif running is not None and running.generation >= generation:  # another task is computing it
+                    waiting[sig] = running
+                else:  # not cached, or cached / started before a later write
                     owner[sig] = idx
-        if pool is not None and len(owner) > 1:
-            future_map = {pool.submit(run_once, node, contexts[idx]): sig for sig, idx in owner.items()}
-            for future in as_completed(future_map):
-                results[future_map[future]] = future.result()
-        else:
-            for sig, idx in owner.items():
-                results[sig] = run_once(node, contexts[idx])
-        with self._stats_lock:
-            for sig in owner:
-                self._coalesce_cache[sig] = (generation, results[sig])
-                self._coalesce_cache.move_to_end(sig)
-            while len(self._coalesce_cache) > _COALESCE_CACHE_SIZE:
-                self._coalesce_cache.popitem(last=False)
+                    flights[sig] = self._coalesce_inflight[sig] = _Flight(generation)
+
+        def settle(sig: tuple[str, str], result: Any, error: BaseException | None) -> None:
+            flight = flights[sig]
+            with self._stats_lock:
+                if error is None:
+                    current = self._coalesce_cache.get(sig)
+                    if current is None or current[0] <= flight.generation:  # never replace a fresher entry
+                        self._coalesce_cache[sig] = (flight.generation, result)
+                        self._coalesce_cache.move_to_end(sig)
+                        while len(self._coalesce_cache) > _COALESCE_CACHE_SIZE:
+                            self._coalesce_cache.popitem(last=False)
+                    results[sig] = result
+                if self._coalesce_inflight.get(sig) is flight:
+                    del self._coalesce_inflight[sig]
+            flight.finish(result, error)
+
+        _run_owned({sig: partial(run_once, node, contexts[idx]) for sig, idx in owner.items()}, pool, settle)
+        for sig, flight in waiting.items():
+            results[sig] = flight.wait()
         return [copy.deepcopy(results[sig]) for sig in signatures]
 
     def _is_template_level(self, node: Node) -> bool:
@@ -264,16 +497,14 @@ class _BaseExecutor:
 
         Its arguments are template-stable (decided at compile time), so a single
         execution serves every instance of every micro-batch in the batch; every
-        context receives its own deep copy.
+        context receives its own deep copy. Concurrent micro-batches of the operator
+        share that one execution.
         """
         if not contexts:
             return []
-        key = (node.id, None)
-        result = self._batch_memo.get(key)
-        if result is MISSING:
-            generation = WRITE_GENERATION.current()
-            result = run_once(node, contexts[0])
-            self._batch_memo.put(key, result, generation)
+        result = self._batch_memo.get_or_compute(
+            (node.id, None), lambda: (run_once(node, contexts[0]), True)
+        )
         return [copy.deepcopy(result) for _ in contexts]
 
 
@@ -285,7 +516,7 @@ _SQL_WRITE_RE = re.compile(
 )
 # Volatile or side-effecting functions (called with parentheses) and volatile keywords.
 _SQL_VOLATILE_RE = re.compile(
-    r"(?<![\w:$.])(random|now|clock_timestamp|statement_timestamp|transaction_timestamp|timeofday|nextval|setval|"
+    r"(?<![\w:$])(random|now|clock_timestamp|statement_timestamp|transaction_timestamp|timeofday|nextval|setval|"
     r"currval|lastval|setseed|set_config|gen_random_\w+|uuid_generate_\w+|txid_\w+|pg_current_xact_id\w*|"
     r"pg_advisory\w*|pg_try_advisory\w*|pg_notify|pg_sleep\w*|dblink\w*|lo_\w+)\s*\("
     r"|(?<![\w:$.])(current_timestamp|localtimestamp|current_time|localtime)\b",
@@ -297,8 +528,12 @@ _DOLLAR_TAG_RE = re.compile(r"\$[A-Za-z_]\w*\$|\$\$")
 
 
 @lru_cache(maxsize=1024)
-def _strip_sql(sql: str) -> str:
-    """Remove comments and replace literals / quoted identifiers by placeholders."""
+def _strip_sql(sql: str, keep_identifiers: bool = False) -> str:
+    """Remove comments and replace literals / quoted identifiers by placeholders.
+
+    With ``keep_identifiers`` a quoted identifier stays (without its quotes), so that
+    ``"random"()`` reads as a call of ``random``; used only by the volatile check.
+    """
     out: List[str] = []
     i, n = 0, len(sql)
     while i < n:
@@ -320,7 +555,10 @@ def _strip_sql(sql: str) -> str:
                         continue
                     break
                 j += 1
-            out.append(" '' " if ch == "'" else " ident ")
+            if ch == '"' and keep_identifiers:
+                out.append(" " + sql[i + 1:j].replace('""', '"') + " ")
+            else:
+                out.append(" '' " if ch == "'" else " ident ")
             i = j + 1
         elif ch == "$":
             m = _DOLLAR_TAG_RE.match(sql, i)
@@ -350,12 +588,26 @@ def sql_is_write(sql: str) -> bool:
 
 @lru_cache(maxsize=1024)
 def sql_coalescible(sql: str) -> bool:
-    """Only read-only statements without volatile functions may share one execution."""
-    return not sql_is_write(sql) and not _SQL_VOLATILE_RE.search(_strip_sql(sql))
+    """Only read-only statements without volatile functions may share one execution.
+
+    A volatile function is recognized however it is written: with or without a schema
+    qualification (``pg_catalog.nextval(...)``) and with quoted names (``"random"()``).
+    The check is conservative: a quoted column that is named like a function and is
+    followed by ``(`` also counts as volatile."""
+    return not sql_is_write(sql) and not _SQL_VOLATILE_RE.search(_strip_sql(sql, keep_identifiers=True))
+
+
+def coalescing_disabled() -> bool:
+    """Experiment switch ``HALO_COALESCE=0`` (default: on): no request coalescing, no result reuse across
+    instances or micro-batches, no once-per-batch (template-level) execution and no statement sharing, for
+    SQL, HTTP and processor operators alike. Every operator then runs once per instance. The plan is unchanged."""
+    return os.environ.get("HALO_COALESCE", "").strip().lower() in ("0", "false", "off", "no")
 
 
 def coalescing_enabled(node: Node) -> bool:
     """A tool operator is coalesced only when the template declares it deterministic."""
+    if coalescing_disabled():
+        return False
     raw = node.raw if isinstance(node.raw, Mapping) else {}
     return as_bool(raw.get("coalesce", False))
 
@@ -405,13 +657,19 @@ def _render_nested(value: Any, context: Mapping[str, Any]) -> Any:
 
 # Request-defining fields of an HTTP operator (rendered against the query context).
 _HTTP_REQUEST_FIELDS = (
-    "url", "method", "params", "query", "body", "json", "headers", *(key for key, _ in HTTP_LATENCY_KEYS),
+    "url", "method", "params", "query", "body", "json", "headers", "timeout_s", "timeout_ms",
+    *(key for key, _ in HTTP_LATENCY_KEYS),
 )
 
 
 def _http_signature(node: Node, context: Mapping[str, Any]) -> str:
     raw = node.raw if isinstance(node.raw, Mapping) else {}
     request = {key: _render_nested(raw[key], context) for key in _HTTP_REQUEST_FIELDS if key in raw}
+    if "params" in raw:
+        # An operator that declares its ``params`` is called with exactly those bindings
+        # (like a SQL statement with its bound parameters): two contexts that bind the
+        # same values are the same call, whatever else they carry.
+        return _stable_json([{}, request])
     return _input_signature(node, context, request)
 
 
@@ -509,40 +767,54 @@ class DBNodeExecutor(_BaseExecutor):
     enable_result_cache: bool = True
     enable_prepared_statements: bool = True
     prepare_threshold: int | None = 1
-    enable_db_explain_analyze: bool = False
-    db_explain_mode: str = "wrap"  # "wrap" (run + explain) or "replace" (explain only)
-    db_explain_sample_rate: float = 1.0
-    _thread_pool: ThreadPoolExecutor | None = field(init=False, repr=False, default=None)
+    # Set by a CPU worker that runs tasks concurrently: at most ``db_concurrency``
+    # statements then run at once, whichever thread runs them. Off by default, so
+    # callers that share one executor across their own threads (baseline harnesses)
+    # keep the previous behavior, where only the executor's pool bounds concurrency.
+    bound_statements: bool = False
+    # Set by a CPU worker that orders its tasks by priority: the statement pool then
+    # starts queued statements best-priority-first (see ``_PriorityPool``). Off by default.
+    priority_pool: bool = False
+    # Set by Halo's CPU worker: identical read-only statements share one execution
+    # across operators and query names. The key is the exact SQL text, the bound
+    # parameters (with their types) and the planner settings pinned for the
+    # (node, query), so statements run under different plans never merge; each
+    # requester gets its own copy relabeled with its query name. Off by default
+    # (key: query name, SQL, parameters), as the baselines expect.
+    share_across_operators: bool = False
+    _thread_pool: "ThreadPoolExecutor | _PriorityPool | None" = field(init=False, repr=False, default=None)
+    _statement_slots: threading.BoundedSemaphore | None = field(init=False, repr=False, default=None)
     # cache_key -> (write generation, result); see WriteGeneration.
     _result_cache: "OrderedDict[tuple, tuple[int, Mapping[str, Any]]]" = field(init=False, repr=False)
+    # cache_key -> execution in progress (guarded by ``_result_cache_lock``).
+    _inflight: Dict[tuple, _Flight] = field(init=False, repr=False)
     _result_cache_lock: threading.Lock = field(init=False, repr=False)
-    _plan_explainer: PostgresPlanExplainer | None = field(init=False, repr=False, default=None)
     # (node_id, query_name) -> planner settings of the physical plan the Optimizer chose.
     _plan_settings: Dict[tuple[str, str], Mapping[str, Any]] = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
         _BaseExecutor.__post_init__(self)
         self._plan_settings = {}
+        if self.bound_statements:
+            self._statement_slots = threading.BoundedSemaphore(max(1, int(self.db_concurrency)))
+        self._inflight = {}
         if self.db_concurrency > 1:
             # Reuse a small thread pool across queries to avoid per-call creation overhead.
-            self._thread_pool = ThreadPoolExecutor(max_workers=self.db_concurrency)
+            self._thread_pool = (
+                _PriorityPool(self.db_concurrency)
+                if self.priority_pool
+                else ThreadPoolExecutor(max_workers=self.db_concurrency)
+            )
         self.enable_result_cache = bool(self.enable_result_cache)
+        if coalescing_disabled():
+            self.enable_result_cache = False
+            self.share_across_operators = False
         if not self.enable_result_cache:
             self.result_cache_size = 0
         self.result_cache_size = max(0, int(self.result_cache_size))
         self._result_cache = OrderedDict()
         self._result_cache_lock = threading.Lock()
-        self.db_explain_sample_rate = float(self.db_explain_sample_rate)
-        if self.db_explain_sample_rate < 0:
-            self.db_explain_sample_rate = 0.0
-        if self.db_explain_sample_rate > 1:
-            self.db_explain_sample_rate = 1.0
-        self.db_explain_mode = (self.db_explain_mode or "wrap").lower()
         self._apply_prepare_settings(self.db_executor)
-        if self.enable_db_explain_analyze:
-            self._plan_explainer = self._maybe_build_plan_explainer()
-            if self._plan_explainer is not None:
-                self._apply_prepare_settings(self._plan_explainer)
 
     def bind_plan(self, plan: ExecutionPlan, batch_memo: BatchMemo | None) -> None:
         """Also pin every SQL statement to the physical plan the Optimizer chose for it."""
@@ -572,19 +844,6 @@ class DBNodeExecutor(_BaseExecutor):
                 f"DBNodeExecutor only supports engine='db' nodes (got engine={node.engine}, type={node.type})"
             )
         return self._execute_db_batch(node, contexts)
-
-    def _execute_input(self, node: Node, context: Mapping[str, Any]) -> Dict[str, Any]:
-        outputs: Dict[str, Any] = {}
-        for name in node.outputs:
-            if name not in context:
-                raise RuntimeError(
-                    f"Input node '{node.id}' missing initial value for output '{name}'."
-                )
-            outputs[name] = context[name]
-        return outputs
-
-    def _execute_passthrough(self, node: Node, context: Mapping[str, Any]) -> Dict[str, Any]:
-        return {name: context.get(name) for name in node.outputs}
 
     def _execute_db(self, node: Node, context: Mapping[str, Any]) -> Dict[str, Any]:
         results = self._execute_db_batch(node, [context])
@@ -630,10 +889,6 @@ class DBNodeExecutor(_BaseExecutor):
                     WRITE_GENERATION.bump()
 
         results_per_context: List[List[Mapping[str, Any]]] = [[] for _ in range(num_contexts)]
-        batch_result_cache: Dict[tuple, Mapping[str, Any]] = {}
-        # Results computed below are stamped with the generation read before running
-        # them, so a write meanwhile (by any worker) keeps them from being served later.
-        generation = WRITE_GENERATION.current()
 
         for query in queries:
             if not (query.coalesce and sql_coalescible(query.sql)):
@@ -644,7 +899,6 @@ class DBNodeExecutor(_BaseExecutor):
                 finally:
                     if sql_is_write(query.sql):
                         # Later reads must observe the write: flush cached results in every worker.
-                        batch_result_cache.clear()
                         WRITE_GENERATION.bump()
                 continue
             if (node.id, query.name) in self._template_ops:
@@ -654,62 +908,57 @@ class DBNodeExecutor(_BaseExecutor):
                     results.append(result)
                 continue
             per_ctx_params: List[tuple[Dict[str, Any], bool]] = []
-            signature_owner: Dict[str, int] = {}
+            ctx_keys: List[tuple | None] = []
+            key_owner: Dict[tuple, int] = {}
 
             for idx, context in enumerate(contexts):
                 params, missing = resolve_query_parameters(query, context, node_id=node.id)
                 has_missing = bool(missing)
                 per_ctx_params.append((params, has_missing))
                 if has_missing:
+                    ctx_keys.append(None)
                     continue
-                signature = self._serialize_parameters(params)
-                if signature not in signature_owner:
-                    signature_owner[signature] = idx
+                # One key for dedup in this batch and for the cache / flight lookup, so
+                # contexts that bind 1 and 1.0 (equal, of different types) never disagree.
+                key = self._statement_key(node, query, self._serialize_parameters(params), params)
+                ctx_keys.append(key)
+                key_owner.setdefault(key, idx)
 
-            to_run: List[tuple[tuple, int, Dict[str, Any]]] = []
-            for signature, ctx_idx in signature_owner.items():
-                cache_key = (query.name, query.sql, signature)
-                cached = batch_result_cache.get(cache_key) or self._get_cached_result(cache_key)
+            # Each distinct statement runs once: a cached or in-flight result (this
+            # batch's, an earlier micro-batch's, or a concurrent task's) is reused.
+            # Results computed below are stamped with the generation the flight started
+            # under, so a write meanwhile (by any worker) keeps them from being served later.
+            resolved: Dict[tuple, Mapping[str, Any]] = {}
+            waiting: Dict[tuple, _Flight] = {}
+            flights: Dict[tuple, _Flight] = {}
+            jobs: Dict[tuple, Callable[[], Mapping[str, Any]]] = {}
+            for cache_key, ctx_idx in key_owner.items():
+                cached, flight, is_owner = self._claim_result(cache_key)
                 if cached is not None:
-                    continue
-                to_run.append((cache_key, ctx_idx, per_ctx_params[ctx_idx][0]))
-
-            if to_run:
-                pool = self._thread_pool
-                if pool is not None and len(to_run) > 1:
-                    future_map = {
-                        pool.submit(
-                            self._run_query_with_fallback, query, contexts[ctx_idx], node.id, params
-                        ): cache_key
-                        for cache_key, ctx_idx, params in to_run
-                    }
-                    for future in as_completed(future_map):
-                        cache_key = future_map[future]
-                        result = future.result()
-                        batch_result_cache[cache_key] = result
+                    resolved[cache_key] = cached
+                elif is_owner:
+                    flights[cache_key] = flight
+                    jobs[cache_key] = partial(
+                        self._run_query_with_fallback, query, contexts[ctx_idx], node.id, per_ctx_params[ctx_idx][0]
+                    )
                 else:
-                    for cache_key, ctx_idx, params in to_run:
-                        context = contexts[ctx_idx]
-                        result = self._run_query_with_fallback(query, context, node.id, params)
-                        batch_result_cache[cache_key] = result
+                    waiting[cache_key] = flight
+
+            def settle(cache_key: tuple, result: Any, error: BaseException | None) -> None:
+                self._settle_result(cache_key, flights[cache_key], result, error)
+                if error is None:
+                    resolved[cache_key] = result
+
+            # Run own statements before waiting on others', so two tasks never wait on each other.
+            _run_owned(jobs, self._thread_pool, settle)
+            for cache_key, flight in waiting.items():
+                resolved[cache_key] = flight.wait()
 
             for idx, (params, has_missing) in enumerate(per_ctx_params):
                 if has_missing:
                     results_per_context[idx].append(self._make_missing_query_result(query, params))
-                    continue
-                signature = self._serialize_parameters(params)
-                cache_key = (query.name, query.sql, signature)
-                result = batch_result_cache.get(cache_key) or self._get_cached_result(cache_key)
-                if result is None:
-                    context = contexts[idx]
-                    result = self._run_db_query(query, context, node_id=node.id)
-                    batch_result_cache[cache_key] = result
-                results_per_context[idx].append(result)
-
-            # Flush this query's batch results into the global LRU (bounded).
-            for cache_key, result in batch_result_cache.items():
-                self._cache_result(cache_key, result, generation)
-
+                else:
+                    results_per_context[idx].append(self._relabel_result(query, resolved[ctx_keys[idx]]))
         return results_per_context
 
     def _run_template_level_query(
@@ -719,16 +968,13 @@ class DBNodeExecutor(_BaseExecutor):
         contexts: Sequence[Mapping[str, Any]],
     ) -> Mapping[str, Any]:
         """Run a template-stable statement (literal parameters) once per batch."""
-        key = (node.id, query.name)
-        result = self._batch_memo.get(key)
-        if result is MISSING:
-            generation = WRITE_GENERATION.current()
+        def compute() -> tuple[Mapping[str, Any], bool]:
             params, missing = resolve_query_parameters(query, contexts[0], node_id=node.id)
             if missing:
-                return self._make_missing_query_result(query, params)
-            result = self._run_query_with_fallback(query, contexts[0], node.id, params)
-            self._batch_memo.put(key, result, generation)
-        return result
+                return self._make_missing_query_result(query, params), False
+            return self._run_query_with_fallback(query, contexts[0], node.id, params), True
+
+        return self._batch_memo.get_or_compute((node.id, query.name), compute)
 
     def _run_db_queries_no_cache(
         self,
@@ -754,8 +1000,8 @@ class DBNodeExecutor(_BaseExecutor):
             if to_run:
                 if pool is not None and len(to_run) > 1:
                     future_map = {
-                        pool.submit(
-                            self._run_query_with_fallback, query, contexts[idx], node.id, params
+                        _submit(
+                            pool, self._run_query_with_fallback, query, contexts[idx], node.id, params
                         ): idx
                         for idx, params in to_run
                     }
@@ -784,30 +1030,74 @@ class DBNodeExecutor(_BaseExecutor):
         with self._result_cache_lock:
             self._result_cache.clear()
 
-    def _cache_result(self, cache_key: tuple, result: Mapping[str, Any], generation: int) -> None:
-        """Store a result, computed after reading write generation ``generation``, in the LRU cache."""
-        if not self.enable_result_cache or self.result_cache_size <= 0:
-            return
+    def _claim_result(self, cache_key: tuple) -> tuple[Mapping[str, Any] | None, _Flight | None, bool]:
+        """Look ``cache_key`` up: ``(result, None, False)`` if cached, ``(None, flight, False)``
+        if another task is computing it, else ``(None, flight, True)`` and the caller owns
+        the flight and must pass it to ``_settle_result``."""
         with self._result_cache_lock:
-            self._result_cache[cache_key] = (generation, result)
-            self._result_cache.move_to_end(cache_key)
-            while len(self._result_cache) > self.result_cache_size:
-                self._result_cache.popitem(last=False)
-
-    def _get_cached_result(self, cache_key: tuple) -> Mapping[str, Any] | None:
-        if not self.enable_result_cache or self.result_cache_size <= 0:
-            return None
-        generation = WRITE_GENERATION.current()
-        with self._result_cache_lock:
+            generation = WRITE_GENERATION.current()
             entry = self._result_cache.get(cache_key)
-            if entry is None:
-                return None
-            if entry[0] < generation:
+            if entry is not None:
+                if entry[0] >= generation:
+                    self._result_cache.move_to_end(cache_key)
+                    return entry[1], None, False
                 # Cached before a later SQL write (by any worker): drop it.
                 del self._result_cache[cache_key]
-                return None
-            self._result_cache.move_to_end(cache_key)
-            return entry[1]
+            flight = self._inflight.get(cache_key)
+            if flight is not None and flight.generation >= generation:
+                return None, flight, False
+            # No flight, or one that started before a later write: start our own.
+            flight = self._inflight[cache_key] = _Flight(generation)
+            return None, flight, True
+
+    def _settle_result(
+        self,
+        cache_key: tuple,
+        flight: _Flight,
+        result: Any,
+        error: BaseException | None,
+    ) -> None:
+        """Finish an owned flight: LRU-cache a result computed after reading the write
+        generation the flight started under (a failure is not cached, and a fresher
+        entry is never replaced), then release the waiters. A newer flight of the same
+        key, started after a write, stays in the in-flight table."""
+        with self._result_cache_lock:
+            if error is None and self.enable_result_cache and self.result_cache_size > 0:
+                current = self._result_cache.get(cache_key)
+                if current is None or current[0] <= flight.generation:
+                    self._result_cache[cache_key] = (flight.generation, result)
+                    self._result_cache.move_to_end(cache_key)
+                    while len(self._result_cache) > self.result_cache_size:
+                        self._result_cache.popitem(last=False)
+            if self._inflight.get(cache_key) is flight:
+                del self._inflight[cache_key]
+        flight.finish(result, error)
+
+    def _statement_key(
+        self,
+        node: Node,
+        query: DBQuery,
+        signature: tuple,
+        params: Mapping[str, Any],
+    ) -> tuple:
+        """Coalescing / cache key of one bound statement (see ``share_across_operators``)."""
+        # Typed parameters: Python equates 1, True and 1.0 (and a repr()-ed list could equal a literal string), but
+        # PostgreSQL binds them as different types.
+        typed = tuple((key, type(params[key]).__name__, value) for key, value in signature)
+        if not self.share_across_operators:
+            return (query.name, query.sql, typed)
+        settings = self._plan_settings.get((node.id, query.name)) or {}
+        pinned = tuple(sorted((str(name), repr(value)) for name, value in settings.items()))
+        return ("shared", query.sql, typed, pinned)
+
+    def _relabel_result(self, query: DBQuery, result: Mapping[str, Any]) -> Mapping[str, Any]:
+        """The result this query's own execution would give, when ``result`` came from an
+        identical statement of another query: same rows, this query's name."""
+        if not self.share_across_operators or "query" not in result or result["query"] == query.name:
+            return result
+        relabeled = dict(result)
+        relabeled["query"] = query.name
+        return relabeled
 
     def _serialize_parameters(self, params: Mapping[str, Any]) -> tuple:
         """Build a hashable signature for ``params`` without going through JSON.
@@ -864,18 +1154,13 @@ class DBNodeExecutor(_BaseExecutor):
     ) -> Mapping[str, Any]:
         # Planner settings of the physical plan the Optimizer chose for this statement.
         settings = self._plan_settings.get((node_id, query.name))
-        start_time = time.perf_counter()
         result: Mapping[str, Any]
-        try:
-            if self.enable_db_explain_analyze and self.db_explain_mode == "replace":
-                result = self._run_db_query_explain_only(query, context, node_id=node_id, settings=settings)
-            else:
+        with _held(self._statement_slots):  # bounds concurrent tasks and inline calls, if enabled
+            start_time = time.perf_counter()
+            try:
                 result = self._run_statement(query, context, node_id=node_id, settings=settings)
-        finally:
-            self._record_db_time(time.perf_counter() - start_time)
-
-        if self.enable_db_explain_analyze and self.db_explain_mode == "wrap":
-            self._maybe_record_explain(query, node_id=node_id, result=result, settings=settings)
+            finally:
+                self._record_db_time(time.perf_counter() - start_time)
         return result
 
     def _run_statement(
@@ -891,21 +1176,6 @@ class DBNodeExecutor(_BaseExecutor):
         # The Postgres default plan pins nothing and keeps the plain call.
         return self.db_executor.run(query, context, node_id=node_id)
 
-    def _maybe_build_plan_explainer(self) -> PostgresPlanExplainer | None:
-        if not isinstance(self.db_executor, PostgresDatabaseExecutor):
-            return None
-        dsn = getattr(self.db_executor, "dsn", None)
-        connect_kwargs = getattr(self.db_executor, "connect_kwargs", None)
-        try:
-            return PostgresPlanExplainer(
-                dsn=dsn,
-                connect_kwargs=dict(connect_kwargs) if connect_kwargs else None,
-                pool_size=1,
-                analyze=True,
-            )
-        except Exception:
-            return None
-
     def _apply_prepare_settings(self, executor: DatabaseExecutor) -> None:
         if not isinstance(executor, PostgresDatabaseExecutor):
             return
@@ -914,98 +1184,6 @@ class DBNodeExecutor(_BaseExecutor):
             return
         if self.prepare_threshold is not None:
             executor.prepare_threshold = self.prepare_threshold
-
-    def _extract_planned_total_cost(self, plan_json: Any) -> float | None:
-        try:
-            if isinstance(plan_json, list) and plan_json:
-                top = plan_json[0]
-                if isinstance(top, Mapping):
-                    plan = top.get("Plan")
-                    if isinstance(plan, Mapping):
-                        cost = plan.get("Total Cost")
-                        if cost is not None:
-                            return float(cost)
-        except Exception:
-            return None
-        return None
-
-    def _maybe_record_explain(
-        self,
-        query: DBQuery,
-        *,
-        node_id: str,
-        result: Mapping[str, Any],
-        settings: Mapping[str, Any] | None = None,
-    ) -> None:
-        explainer = self._plan_explainer
-        if explainer is None:
-            return
-        if self.db_explain_sample_rate <= 0:
-            return
-        if self.db_explain_sample_rate < 1.0:
-            import random
-            if random.random() > self.db_explain_sample_rate:
-                return
-        params = result.get("parameters")
-        if not isinstance(params, Mapping):
-            return
-        try:
-            plan_json, plan_metric = explainer.explain(query, params, settings=settings or None)
-        except Exception:
-            return
-        planned_cost = self._extract_planned_total_cost(plan_json)
-        query_key = f"{node_id}:{query.name}"
-        metrics.record_db_explain(
-            query_key,
-            runtime_ms=plan_metric.runtime_ms,
-            planned_total_cost=planned_cost,
-            shared_hit_blocks=plan_metric.shared_hit_blocks,
-            shared_read_blocks=plan_metric.shared_read_blocks,
-            local_hit_blocks=plan_metric.local_hit_blocks,
-            local_read_blocks=plan_metric.local_read_blocks,
-            relations=dict(plan_metric.relations) if plan_metric.relations else None,
-            indexes=dict(plan_metric.indexes) if plan_metric.indexes else None,
-        )
-
-    def _run_db_query_explain_only(
-        self,
-        query: DBQuery,
-        context: Mapping[str, Any],
-        *,
-        node_id: str,
-        settings: Mapping[str, Any] | None = None,
-    ) -> Mapping[str, Any]:
-        explainer = self._plan_explainer
-        if explainer is None:
-            # Fallback to normal execution if explain is unavailable.
-            return self._run_statement(query, context, node_id=node_id, settings=settings)
-        params, missing = resolve_query_parameters(query, context, node_id=node_id)
-        if missing:
-            raise MissingQueryInputs(query.name, missing)
-        plan_json, plan_metric = explainer.explain(query, params, settings=settings or None)
-        planned_cost = self._extract_planned_total_cost(plan_json)
-        query_key = f"{node_id}:{query.name}"
-        metrics.record_db_explain(
-            query_key,
-            runtime_ms=plan_metric.runtime_ms,
-            planned_total_cost=planned_cost,
-            shared_hit_blocks=plan_metric.shared_hit_blocks,
-            shared_read_blocks=plan_metric.shared_read_blocks,
-            local_hit_blocks=plan_metric.local_hit_blocks,
-            local_read_blocks=plan_metric.local_read_blocks,
-            relations=dict(plan_metric.relations) if plan_metric.relations else None,
-            indexes=dict(plan_metric.indexes) if plan_metric.indexes else None,
-        )
-        # Return a minimal DB-like result so downstream prompt building still works.
-        return {
-            "query": query.name,
-            "sql": query.sql,
-            "parameters": params,
-            "rows": [],
-            "rowcount": 0,
-            "note": "EXPLAIN ANALYZE (BUFFERS) mode: query results not collected.",
-            "explain": plan_json,
-        }
 
     def _run_query_with_fallback(
         self,
@@ -1034,19 +1212,41 @@ class HTTPNodeExecutor(_BaseExecutor):
       latency model while the call returns real data.
     - latency injection: ``sleep_s`` / ``sleep_ms`` (and, on a node without a
       ``url``, any latency key) only sleep for a Gamma-distributed time around that
-      mean, for reproducible runs; a ``url`` is then never contacted.
+      mean, for reproducible runs; a ``url`` is then never contacted. The call returns
+      a fixed payload (``stand_in_payload``: a status and an echo of the node's bound
+      ``params``), never the sampled latency, so prompts do not depend on the draw.
+      A node that declares ``params`` is keyed by them when coalesced.
     """
 
     http_concurrency: int = 32
     default_sleep_s: float = 0.0
-    _thread_pool: ThreadPoolExecutor | None = field(init=False, repr=False, default=None)
+    # Set by a CPU worker that runs tasks concurrently: at most ``http_concurrency``
+    # calls then run at once, whichever thread issues them. Off by default (see
+    # ``DBNodeExecutor.bound_statements``).
+    bound_calls: bool = False
+    # As ``DBNodeExecutor.priority_pool``, for HTTP calls.
+    priority_pool: bool = False
+    # Set by a CPU worker that runs tasks concurrently: each call draws its latency from
+    # a generator seeded by the node and the request, not from the global ``random``
+    # generator, whose draws would otherwise follow the execution order (the sampled
+    # latency reaches the payload, hence downstream prompts). Same distribution. Off by
+    # default, where the global generator is used as before (baselines, serial processor).
+    deterministic_latency: bool = False
+    _thread_pool: "ThreadPoolExecutor | _PriorityPool | None" = field(init=False, repr=False, default=None)
+    _call_slots: threading.BoundedSemaphore | None = field(init=False, repr=False, default=None)
 
     def __post_init__(self) -> None:
         _BaseExecutor.__post_init__(self)
         self.http_concurrency = max(1, int(self.http_concurrency))
+        if self.bound_calls:
+            self._call_slots = threading.BoundedSemaphore(self.http_concurrency)
         self.default_sleep_s = max(0.0, float(self.default_sleep_s))
         if self.http_concurrency > 1:
-            self._thread_pool = ThreadPoolExecutor(max_workers=self.http_concurrency)
+            self._thread_pool = (
+                _PriorityPool(self.http_concurrency)
+                if self.priority_pool
+                else ThreadPoolExecutor(max_workers=self.http_concurrency)
+            )
 
     def execute(self, node: Node, context: Mapping[str, Any]) -> Dict[str, Any]:
         return self.execute_batch(node, [context])[0]
@@ -1073,13 +1273,17 @@ class HTTPNodeExecutor(_BaseExecutor):
         outputs: List[Dict[str, Any]] = [{} for _ in contexts]
         future_map = {}
         for idx, context in enumerate(contexts):
-            future_map[self._thread_pool.submit(self._execute_http_once, node, context)] = idx
+            future_map[_submit(self._thread_pool, self._execute_http_once, node, context)] = idx
         for future in as_completed(future_map):
             idx = future_map[future]
             outputs[idx] = future.result()
         return outputs
 
     def _execute_http_once(self, node: Node, context: Mapping[str, Any]) -> Dict[str, Any]:
+        with _held(self._call_slots):
+            return self._execute_http_call(node, context)
+
+    def _execute_http_call(self, node: Node, context: Mapping[str, Any]) -> Dict[str, Any]:
         raw = node.raw if isinstance(node.raw, Mapping) else {}
         if raw.get("url"):
             if any(key in raw for key, _ in HTTP_PADDED_LATENCY_KEYS):
@@ -1087,12 +1291,12 @@ class HTTPNodeExecutor(_BaseExecutor):
             if not any(key in raw for key in HTTP_SLEEP_KEYS):
                 return self._execute_live(node, raw, context)
         mean_sleep_s = self._resolve_sleep_seconds(node, context)
-        sleep_s = self._sample_sleep_seconds(mean_sleep_s)
+        sleep_s = self._draw_latency(node, context, mean_sleep_s)
         start_time = time.perf_counter()
         if sleep_s > 0:
             time.sleep(sleep_s)
         self._record_api_time(time.perf_counter() - start_time, count=1)
-        return self._build_outputs(node, sleep_s)
+        return self._build_outputs(node, context)
 
     def _execute_padded(self, node: Node, raw: Mapping[str, Any], context: Mapping[str, Any]) -> Dict[str, Any]:
         """Issue the node's request, then pad the call to a latency sampled around its
@@ -1103,7 +1307,9 @@ class HTTPNodeExecutor(_BaseExecutor):
         like a SQL statement with missing parameters it yields a ``skipped`` payload,
         and the call still takes its sampled latency.
         """
-        target_s = self._sample_sleep_seconds(self._resolve_sleep_seconds(node, context, HTTP_PADDED_LATENCY_KEYS))
+        target_s = self._draw_latency(
+            node, context, self._resolve_sleep_seconds(node, context, HTTP_PADDED_LATENCY_KEYS)
+        )
         start_time = time.perf_counter()
         missing = _unbound_request_inputs(raw, context)
         if missing:
@@ -1167,25 +1373,52 @@ class HTTPNodeExecutor(_BaseExecutor):
         seconds = http_latency_seconds(node.raw or {}, render=lambda v: render_template(v, context), keys=keys)
         return self.default_sleep_s if seconds is None else seconds
 
+    def _call_rng(self, node: Node, context: Mapping[str, Any]) -> random.Random | None:
+        """Generator of one call's latency draw: seeded by a stable hash of the node id and
+        the request signature, so the draw does not depend on execution order. ``None``
+        (the global generator) unless ``deterministic_latency``."""
+        if not self.deterministic_latency:
+            return None
+        digest = hashlib.sha256(f"{node.id}\0{_http_signature(node, context)}".encode("utf-8")).digest()
+        return random.Random(int.from_bytes(digest[:8], "big"))
+
+    def _draw_latency(self, node: Node, context: Mapping[str, Any], mean_sleep_s: float) -> float:
+        """One call's sampled latency: from its own generator when ``deterministic_latency``,
+        else (default) exactly ``_sample_sleep_seconds(mean)`` on the global generator."""
+        rng = self._call_rng(node, context)
+        if rng is None:
+            return self._sample_sleep_seconds(mean_sleep_s)
+        token = _LATENCY_RNG.set(rng)
+        try:
+            return self._sample_sleep_seconds(mean_sleep_s)
+        finally:
+            _LATENCY_RNG.reset(token)
+
     def _sample_sleep_seconds(self, mean_sleep_s: float) -> float:
         if mean_sleep_s <= 0:
             return 0.0
         # Chi-square(df=k) where mean=k; use Gamma(k/2, 2).
-        return max(0.0, random.gammavariate(mean_sleep_s / 2.0, 2.0))
+        return max(0.0, (_LATENCY_RNG.get() or random).gammavariate(mean_sleep_s / 2.0, 2.0))
 
-    def _build_outputs(self, node: Node, sleep_s: float) -> Dict[str, Any]:
+    def _build_outputs(self, node: Node, context: Mapping[str, Any]) -> Dict[str, Any]:
+        """The payload of a latency-injected call: a fixed status and an echo of the
+        bound ``params``. It never carries the sampled latency, which would otherwise
+        reach downstream prompts (the same payload for every draw)."""
         if not node.outputs:
             return {}
-        payload = {
-            "status": "ok",
-            "sleep_s": sleep_s,
-            "sleep_ms": int(round(sleep_s * 1000.0)),
-        }
-        if all(name in payload for name in node.outputs):
-            return {name: payload[name] for name in node.outputs}
-        if len(node.outputs) == 1:
-            return {node.outputs[0]: payload}
-        return {name: dict(payload) for name in node.outputs}
+        payload = stand_in_payload(node, context)
+        return {name: copy.deepcopy(payload) for name in node.outputs}
+
+
+def stand_in_payload(node: Node, context: Mapping[str, Any]) -> Dict[str, Any]:
+    """Payload of an HTTP stand-in: ``{"status": "ok"}`` plus, when the node declares
+    ``params``, their rendered values under ``params``. Shared by Halo and the baseline
+    scripts so both sides build identical prompts."""
+    raw = node.raw if isinstance(node.raw, Mapping) else {}
+    payload: Dict[str, Any] = {"status": "ok"}
+    if "params" in raw:
+        payload["params"] = _render_nested(raw["params"], context)
+    return payload
 
 
 @dataclass(slots=True)
@@ -1251,6 +1484,40 @@ class VLLMNodeExecutor(_BaseExecutor):
             # Warmup best-effort; failures will surface on real execution.
             return
 
+    # ---- streaming path (used by the GPU worker's streaming mode) ------------
+
+    def can_stream(self, node: Node) -> bool:
+        """Whether ``node`` runs on a streaming-capable engine (loads it if needed)."""
+        if not is_llm_engine(node.engine):
+            return False
+        engine = self.engine_provider.resolve(node, on_initialize=self._record_model_init_time)
+        return callable(getattr(engine, "submit", None))
+
+    def submit_stream(
+        self,
+        node: Node,
+        contexts: Sequence[Mapping[str, Any]],
+        keys: Sequence[Any],
+        on_done: Callable[[Any, str | None, BaseException | None], None],
+    ) -> None:
+        """Admit one request per context without waiting: ``on_done(key, text, error)``
+        fires as each finishes. The caller turns text into outputs with ``parse_response``
+        and accounts time with ``stream_stats`` (nothing is recorded here)."""
+        engine = self.engine_provider.resolve(node, on_initialize=self._record_model_init_time)
+        serialize_cache: Dict[int, str] = {}
+        prompts = [self._build_prompt(node, ctx, serialize_cache=serialize_cache) for ctx in contexts]
+        engine.submit(keys, prompts, on_done, label=node.id)
+
+    def parse_response(self, node: Node, response: str, context: Mapping[str, Any]) -> Dict[str, Any]:
+        """Same parsing as the blocking path, for one finished request."""
+        return self._extract_outputs(node, response)
+
+    def stream_stats(self, elapsed: float, prompt_count: int) -> Dict[str, Any]:
+        """Stats for one result message of the streaming path: ``elapsed`` is the wall-clock
+        slice of LLM-busy time it covers, so sums over messages are not per-request latencies."""
+        self._record_llm_time(elapsed, prompt_count=prompt_count)
+        return self.consume_stats()
+
     def _execute_vllm_batch(
         self,
         node: Node,
@@ -1270,7 +1537,7 @@ class VLLMNodeExecutor(_BaseExecutor):
         # ``json.dumps(prepared_result)`` output by object identity so we do
         # the prepare+encode work once per unique result, not once per context.
         serialize_cache: Dict[int, str] = {}
-        prompts = [self._build_prompt(node, ctx, [], serialize_cache=serialize_cache) for ctx in contexts]
+        prompts = [self._build_prompt(node, ctx, serialize_cache=serialize_cache) for ctx in contexts]
         start_time = time.perf_counter()
         try:
             responses = engine.generate_batch(prompts, label=node.id)
@@ -1278,7 +1545,7 @@ class VLLMNodeExecutor(_BaseExecutor):
             self._record_llm_time(time.perf_counter() - start_time, prompt_count=len(prompts))
 
         for response, context in zip(responses, contexts):
-            outputs = self._extract_outputs(node, response, context)
+            outputs = self._extract_outputs(node, response)
             outputs_list.append(outputs)
 
         return outputs_list
@@ -1287,36 +1554,33 @@ class VLLMNodeExecutor(_BaseExecutor):
         self,
         node: Node,
         context: Mapping[str, Any],
-        db_results: List[Any],
         *,
         serialize_cache: Dict[int, str] | None = None,
-    ) -> str:
-        parts: List[str] = []
-        if getattr(node, "system_prompt", None):
-            parts.append(render_template(node.system_prompt.strip(), context))
+    ) -> ChatPrompt:
+        """The chat request of one LLM operator, rendered by the model's chat template (``render_chat_prompt``).
 
+        ``system`` is the rendered system prompt; ``user`` holds one ``[Input::name]`` block per input value (in the
+        template's ``inputs`` order), then one ``[DB::query]`` block per SQL result the operator itself declares
+        (``db_queries``, recorded by the parser in ``node.raw[SQL_INPUTS_KEY]``), joined by blank lines. Any other input,
+        whatever its shape (an HTTP or LLM output with a ``rows`` key included), stays an ``[Input]`` block. The
+        baselines send the same two messages."""
+        system = render_template(node.system_prompt.strip(), context) if getattr(node, "system_prompt", None) else None
+        sql_inputs = [name for name in node.raw.get(SQL_INPUTS_KEY, ()) if name in node.inputs]
+        blocks: List[str] = []
         for input_name in node.inputs:
-            if input_name in context:
-                rendered = self._render_prompt_value(
-                    context[input_name], serialize_cache=serialize_cache
-                )
-                parts.append(f"[Input::{input_name}]\n{rendered}")
+            if input_name in context and input_name not in sql_inputs:
+                blocks.append(f"[Input::{input_name}]\n{self._render_prompt_value(context[input_name])}")
+        for name in sql_inputs:  # the operator's own SQL results, in ``db_queries`` order
+            if name in context:
+                value = context[name]
+                label = value.get("query", "unknown") if isinstance(value, Mapping) else "unknown"
+                blocks.append(f"[DB::{label}]\n{self._serialize_db_result(value, serialize_cache=serialize_cache)}")
+        return render_chat_prompt(node.model, system, "\n\n".join(blocks))
 
-        for result in db_results:
-            label = result.get("query", "unknown") if isinstance(result, Mapping) else "unknown"
-            serialized = self._serialize_db_result(result, serialize_cache=serialize_cache)
-            parts.append(f"[DB::{label}]\n{serialized}")
-
-        return "\n\n".join(parts)
-
-    def _render_prompt_value(
-        self,
-        value: Any,
-        *,
-        serialize_cache: Dict[int, str] | None = None,
-    ) -> str:
+    def _render_prompt_value(self, value: Any) -> str:
+        """An ``[Input::name]`` value as the baselines render it: a mapping with ``rows`` is trimmed like a SQL result."""
         if isinstance(value, Mapping) and "rows" in value:
-            return self._serialize_db_result(value, serialize_cache=serialize_cache)
+            value = self._prepare_result_for_prompt(value)
         try:
             if isinstance(value, (Mapping, Sequence)) and not isinstance(value, (str, bytes, bytearray)):
                 return json.dumps(value, ensure_ascii=False)
@@ -1381,12 +1645,7 @@ class VLLMNodeExecutor(_BaseExecutor):
             idx = end
         return response
 
-    def _extract_outputs(
-        self,
-        node: Node,
-        response: str,
-        context: Mapping[str, Any],
-    ) -> Dict[str, Any]:
+    def _extract_outputs(self, node: Node, response: str) -> Dict[str, Any]:
         parsed = self._maybe_parse_structured_response(response)
         outputs: Dict[str, Any] = {}
 
@@ -1414,10 +1673,7 @@ class VLLMNodeExecutor(_BaseExecutor):
                 return value[:max_chars] + "...[truncated]"
             return value
         if isinstance(value, Decimal):
-            try:
-                return float(value)
-            except (ValueError, OverflowError):
-                return str(value)
+            return str(value)  # as the baselines' DB worker sends it (pydantic JSON mode): "2246.05", "146"
         if isinstance(value, (date, datetime)):  # DATE and TIMESTAMP columns
             return value.isoformat()
         if isinstance(value, Mapping):
@@ -1447,11 +1703,12 @@ class VLLMNodeExecutor(_BaseExecutor):
         return prepared
 
 
-# Backward compatibility export
+# Names re-exported by `from halo.executor import *`
 __all__ = [
     "ExecutionStats",
     "DBNodeExecutor",
     "HTTPNodeExecutor",
+    "stand_in_payload",
     "ProcessorNodeExecutor",
     "VLLMNodeExecutor",
 ]

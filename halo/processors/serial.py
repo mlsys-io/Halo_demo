@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-import time
 from typing import Any, Dict, List, MutableMapping, Sequence, Set
 
+from ..loops import build_loop_plan, exit_holds
 from ..models import ExecutionPlan, ExecutionTask, GraphSpec, is_llm_engine, llm_model_key
-from ..monitoring import ProgressMonitor, start_progress_monitor, start_system_monitor
+from ..monitoring import ProgressMonitor, start_progress_monitor
 from .base import BaseGraphProcessor, count_progress_nodes, is_progress_node
 
 class SerialGraphProcessor(BaseGraphProcessor):
@@ -31,7 +31,6 @@ class SerialGraphProcessor(BaseGraphProcessor):
         if not initial_inputs_list:
             return []
         self._begin_batch(plan)
-        monitor = start_system_monitor(graph.name)
         progress_monitor = start_progress_monitor(
             graph.name,
             total_units=len(initial_inputs_list) * count_progress_nodes(plan, graph),
@@ -48,8 +47,6 @@ class SerialGraphProcessor(BaseGraphProcessor):
         finally:
             if progress_monitor:
                 progress_monitor.stop()
-            if monitor:
-                monitor.stop()
 
     def _run_single(
         self,
@@ -73,14 +70,41 @@ class SerialGraphProcessor(BaseGraphProcessor):
             key=lambda nid: plan_order.get(nid, 0),
         )
         completed: Set[str] = set()
+        # Early-exit loops (halo.loops): once the exit test holds after iteration i, the operators
+        # of later iterations are completed without running, as soon as iteration i is complete.
+        loop_plan = build_loop_plan(graph, tasks_by_id)
+        exit_iter: Dict[str, int] = {}
+
+        def skipped(nid: str) -> bool:
+            info = loop_plan.node_iter.get(nid) if loop_plan else None
+            return bool(info and exit_iter.get(info[0], info[1]) < info[1])
+
+        def skip_ready(nid: str) -> bool:
+            lid, _ = loop_plan.node_iter[nid]
+            return all(n in completed for n in loop_plan.iter_nodes[(lid, exit_iter[lid])])
 
         while ready:
-            node_id = ready.pop(0)
+            pick = next((nid for nid in ready if not skipped(nid) or skip_ready(nid)), None)
+            if pick is None:
+                raise RuntimeError("Graph execution stalled on skipped loop operators.")
+            ready.remove(pick)
+            node_id = pick
             node = graph.nodes.get(node_id)
             if node is None:
                 raise RuntimeError(f"Node '{node_id}' not found in graph.")
 
-            start_time = time.perf_counter()
+            if skipped(node_id):
+                completed.add(node_id)
+                for child in dependents.get(node_id, []):
+                    deps = dependencies[child]
+                    deps.discard(node_id)
+                    if not deps and child not in completed and child not in ready:
+                        ready.append(child)
+                ready.sort(key=lambda nid: plan_order.get(nid, 0))
+                if progress_monitor and is_progress_node(node):
+                    progress_monitor.record(1)
+                continue
+
             if node.type == "input":
                 outputs: Dict[str, Any] = {}
                 for name in node.outputs:
@@ -112,13 +136,15 @@ class SerialGraphProcessor(BaseGraphProcessor):
                 stats = {}
             else:
                 raise RuntimeError(f"Unsupported node: engine={node.engine}, type={node.type}")
-            total_time = time.perf_counter() - start_time
             self._record_worker_metrics(stats)
-            self._record_node_metrics(node, total_time=total_time, stats=stats, count=1)
 
             if outputs:
                 context.update(outputs)
             completed.add(node_id)
+            if loop_plan is not None and node_id in loop_plan.exits:
+                lid, it, spec = loop_plan.exits[node_id]
+                if lid not in exit_iter and exit_holds(spec, context):
+                    exit_iter[lid] = it
             if progress_monitor and is_progress_node(node):
                 progress_monitor.record(1)
 

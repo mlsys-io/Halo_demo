@@ -100,7 +100,6 @@ class Edge:
 
     source: str
     target: str
-    mapping: Dict[str, str]
 
 
 @dataclass(frozen=True, slots=True)

@@ -335,7 +335,7 @@ class QueryPlanEvaluator:
 def plan_evaluator_from_env(env: Mapping[str, str] | None = None) -> QueryPlanEvaluator:
     """Build a Postgres plan evaluator from environment variables."""
     env_map = env or os.environ
-    dsn = env_map.get("HALO_PLAN_PG_DSN") or env_map.get("HALO_PG_DSN")
+    dsn = env_map.get("HALO_PG_DSN")
     connect_kwargs = _plan_db_connect_kwargs(env_map)
 
     def factory() -> PostgresPlanExplainer:
@@ -347,25 +347,25 @@ def plan_evaluator_from_env(env: Mapping[str, str] | None = None) -> QueryPlanEv
 def _plan_db_connect_kwargs(env: Mapping[str, str]) -> Dict[str, object]:
     kwargs: Dict[str, object] = {}
 
-    host = env.get("HALO_PLAN_PG_HOST") or env.get("HALO_PG_HOST") or "/var/run/postgresql"
+    host = env.get("HALO_PG_HOST") or "/var/run/postgresql"
     if host:
         kwargs["host"] = host
 
-    port_value = env.get("HALO_PLAN_PG_PORT") or env.get("HALO_PG_PORT") or "4032"
+    port_value = env.get("HALO_PG_PORT") or "4032"
     try:
         kwargs["port"] = int(port_value)
     except (TypeError, ValueError):
         pass
 
-    dbname = env.get("HALO_PLAN_PG_DBNAME") or env.get("HALO_PG_DBNAME") or "finewiki"
+    dbname = env.get("HALO_PG_DBNAME") or "finewiki"
     if dbname:
         kwargs["dbname"] = dbname
 
-    user = env.get("HALO_PLAN_PG_USER") or env.get("HALO_PG_USER") or env.get("USER") or "postgres"
+    user = env.get("HALO_PG_USER") or env.get("USER") or "postgres"
     if user:
         kwargs["user"] = user
 
-    password = env.get("HALO_PLAN_PG_PASSWORD") or env.get("HALO_PG_PASSWORD")
+    password = env.get("HALO_PG_PASSWORD")
     if password:
         kwargs["password"] = password
 

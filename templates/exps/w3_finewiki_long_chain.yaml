@@ -27,7 +27,8 @@ graph:
       params:
         topic: "{{ user_query }}"
         limit: 30
-      latency_s: 3
+      latency_s: 0.0253
+      coalesce: true
       inputs:
         - user_query
       outputs:
@@ -41,7 +42,8 @@ graph:
       params:
         topic: "{{ user_query }}"
         limit: 40
-      latency_s: 3
+      latency_s: 0.0236
+      coalesce: true
       inputs:
         - user_query
       outputs:

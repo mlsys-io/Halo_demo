@@ -1,11 +1,14 @@
-# Evaluation workloads W1–W6
+# Evaluation workloads W1–W6 and the refinement loop E3
 
-These are the six workload templates of the paper's evaluation (Fig. 5), prepared
-for this prototype. Their DAG topology, models, SQL statements, rule-processor
-configurations, and per-operator latency means are the ones evaluated. What changed
-is that each HTTP operator now issues a real request to a local mock API and passes
-the JSON answer to the agent that consumes it; Halo still pads every call to a
-Gamma-distributed latency with the evaluated mean (3 s or 6 s).
+These are the six workload templates of the paper's evaluation (Fig. 5) and the
+bounded refinement loop with early exit (E3), prepared for this prototype. Their DAG
+topology, models, SQL statements, rule-processor configurations, and per-operator
+latency means are the ones evaluated. What changed is that each HTTP operator now
+issues a real request to a local mock API and passes the JSON answer to the agent
+that consumes it; Halo still pads every call to a Gamma-distributed latency with the
+evaluated mean, which is calibrated to the time of the SQL statement the HTTP
+operator replaced (table below). Identical requests of a batch are coalesced
+(`coalesce: true`): one call serves every instance with the same parameters.
 
 | W | File | Dataset (Postgres DB) | Fig. 5 title | LLM / tool operators | Tools |
 |---|---|---|---|---|---|
@@ -15,6 +18,7 @@ Gamma-distributed latency with the evaluated mean (3 s or 6 s).
 | W4 | `w4_finewiki_bridge.yaml` | FineWiki (`finewiki`) | FineWiki-Bridge | 9 / 3 | 2 SQL, 1 HTTP |
 | W5 | `w5_tpch_trident.yaml` | TPC-H SF 10 (`tpch`) | TPCH-Trident | 7 / 10 | 7 SQL, 2 HTTP, 1 rule processor |
 | W6 | `w6_tpch_fanout.yaml` | TPC-H SF 10 (`tpch`) | TPCH-Fanout | 9 / 13 | 10 SQL, 2 HTTP, 1 rule processor |
+| E3 | `e3_finewiki_factcheck_loop.yaml` | FineWiki (`finewiki`) | Fact-checked summary, loop of at most 3 rounds | 5 (11 unrolled) / 2 (+3 gates) | 1 SQL + 1 SQL per round, 1 HTTP, 1 rule gate per round |
 
 Tool operators are counted after atomization: every `db_queries` entry becomes its
 own SQL operator, and HTTP and rule-processor nodes count once each. LLM nodes use
@@ -28,16 +32,17 @@ same databases, so the payload is real data:
 
 | W | Node | Request | Payload rows | Mean latency |
 |---|---|---|---|---|
-| W1 | `http_entry_movie_by_title` | `GET /imdb/titles/search?keyword=<search_keyword>&limit=25` | Movies, TV movies, and TV series whose primary or original title contains the keyword, most-voted first: `tconst`, `primary_title`, `original_title`, `start_year`, `title_type`, `average_rating`, `num_votes` | 3 s |
-| W1 | `http_entry_movie_recent` | `GET /imdb/titles/recent?keyword=<search_keyword>&since=2000&limit=15` | Movies and TV movies released in 2000 or later that match the keyword, most-voted first: `tconst`, `primary_title`, `start_year`, `genres`, `average_rating`, `num_votes` | 3 s |
-| W2 | `http_people_overview` | `GET /imdb/people/search?keyword=<search_keyword>&limit=40` | People whose name contains the keyword, in name order: `nconst`, `primary_name`, `primary_profession`, `known_for_titles` | 3 s |
-| W3 | `http_fw_category_pages` | `GET /finewiki/categories?topic=<user_query>&limit=30` | Wikipedia categories of the articles whose title contains the topic, most shared first: `category`, `title`, `url`, `member_count`, `member_pages` | 3 s |
-| W3 | `http_fw_outbound_links` | `GET /finewiki/outbound-links?topic=<user_query>&limit=40` | Articles whose title contains the topic, each with the article titles it links to: `page_id`, `title`, `url`, `outbound_link_count`, `outbound_links` (first 25) | 3 s |
-| W4 | `http_fw_category_pages` | `GET /finewiki/categories?topic=<user_query>&limit=20` | As in W3 | 3 s |
-| W5 | `http_tpch_q12_shipmode` | `GET /tpch/reports/shipmode-priority?shipmode=..&shipmode2=..&year=..` | TPC-H Q12, one row per ship mode: `l_shipmode`, `line_count`, and the lines of high-priority (`1-URGENT`, `2-HIGH`) and other orders, `high_line_count` and `low_line_count`, among lines received that year after their commit date and shipped before it | 6 s |
-| W5 | `http_tpch_q14_promo` | `GET /tpch/reports/promo-revenue?year=..` | TPC-H Q14: `promo_revenue`, the percentage of September revenue from `PROMO%` parts | 6 s |
-| W6 | `http_s1_q3_q3_segment_revenue` | `GET /tpch/reports/segment-revenue?segment=..&year=..` | For the segment's orders placed that year: `revenue`, `line_cnt`, `high_pri_lines`, `low_pri_lines`, over lines shipped after the order date | 6 s |
-| W6 | `http_s1_q3_q12_shipmode_priority` | `GET /tpch/reports/shipmode-priority?shipmode=..&shipmode2=..&year=..` | As W5's Q12 report | 6 s |
+| W1 | `http_entry_movie_by_title` | `GET /imdb/titles/search?keyword=<search_keyword>&limit=25` | Movies, TV movies, and TV series whose primary or original title contains the keyword, most-voted first: `tconst`, `primary_title`, `original_title`, `start_year`, `title_type`, `average_rating`, `num_votes` | 0.497 s |
+| W1 | `http_entry_movie_recent` | `GET /imdb/titles/recent?keyword=<search_keyword>&since=2000&limit=15` | Movies and TV movies released in 2000 or later that match the keyword, most-voted first: `tconst`, `primary_title`, `start_year`, `genres`, `average_rating`, `num_votes` | 0.356 s |
+| W2 | `http_people_overview` | `GET /imdb/people/search?keyword=<search_keyword>&limit=40` | People whose name contains the keyword, in name order: `nconst`, `primary_name`, `primary_profession`, `known_for_titles` | 13.88 s |
+| W3 | `http_fw_category_pages` | `GET /finewiki/categories?topic=<user_query>&limit=30` | Wikipedia categories of the articles whose title contains the topic, most shared first: `category`, `title`, `url`, `member_count`, `member_pages` | 0.0253 s |
+| W3 | `http_fw_outbound_links` | `GET /finewiki/outbound-links?topic=<user_query>&limit=40` | Articles whose title contains the topic, each with the article titles it links to: `page_id`, `title`, `url`, `outbound_link_count`, `outbound_links` (first 25) | 0.0236 s |
+| W4 | `http_fw_category_pages` | `GET /finewiki/categories?topic=<user_query>&limit=20` | As in W3 | 0.0253 s |
+| W5 | `http_tpch_q12_shipmode` | `GET /tpch/reports/shipmode-priority?shipmode=..&shipmode2=..&year=..` | TPC-H Q12, one row per ship mode: `l_shipmode`, `line_count`, and the lines of high-priority (`1-URGENT`, `2-HIGH`) and other orders, `high_line_count` and `low_line_count`, among lines received that year after their commit date and shipped before it | 1.34 s |
+| W5 | `http_tpch_q14_promo` | `GET /tpch/reports/promo-revenue?year=..` | TPC-H Q14: `promo_revenue`, the percentage of September revenue from `PROMO%` parts | 13.69 s |
+| W6 | `http_s1_q3_q3_segment_revenue` | `GET /tpch/reports/segment-revenue?segment=..&year=..` | For the segment's orders placed that year: `revenue`, `line_cnt`, `high_pri_lines`, `low_pri_lines`, over lines shipped after the order date | 2.57 s |
+| W6 | `http_s1_q3_q12_shipmode_priority` | `GET /tpch/reports/shipmode-priority?shipmode=..&shipmode2=..&year=..` | As W5's Q12 report | 1.33 s |
+| E3 | `http_fw_category_pages` | `GET /finewiki/categories?topic=<user_query>&limit=20` | As in W3 | 0.0253 s |
 
 The TPC-H parameters come from `tpch_params`. Every response is a JSON object with
 `endpoint`, `params`, `rowcount`, and `rows` (plus `report` for TPC-H), so Halo
@@ -75,8 +80,9 @@ An HTTP node runs in one of three modes, chosen by the keys it declares:
   cut short, so the paper's latency model holds while the service answers within it.
   The bundled mock API caches every answer.
 - `sleep_s` or `sleep_ms`: latency injection alone; a `url` is never contacted. This
-  is how the paper's runs served HTTP calls; replace `latency_s` with `sleep_s` in a
-  template to reproduce them without the mock API.
+  is how the paper's runs served most HTTP calls (the FineWiki category lookups called
+  the mock API with `latency_s`); replace `latency_s` with `sleep_s` in a template to
+  reproduce them without the mock API.
 - `url` alone: a live request, with `timeout_s` or `timeout_ms` as its timeout.
 
 Before planning, Halo profiles HTTP nodes on the sample contexts. A request whose
@@ -144,7 +150,8 @@ optimizer = GraphOptimizer(num_gpus=4, num_cpu_workers=2, scheduler_mode="dp", p
                            plan_evaluator=QueryPlanEvaluator(explainer_connect_kwargs=pg))
 plan = optimizer.build_plan(graph, sample_contexts=contexts[:4], input_query_count=len(contexts))
 
-processor = MultiProcessGraphProcessor(db_connect_kwargs=pg, max_batch_size="auto", persistent_workers=True)
+processor = MultiProcessGraphProcessor(db_connect_kwargs=pg, db_pool_size=64, executor_kwargs={"db_concurrency": 64},
+                                       max_batch_size=256, persistent_workers=True)
 try:
     results = processor.run_batch(plan, graph, contexts)
 finally:
@@ -152,16 +159,21 @@ finally:
 print(results[0]["final_answer"])
 ```
 
-Use `dbname` `imdb` for W1/W2 and `finewiki` for W3/W4. Inputs follow the
+Use `dbname` `imdb` for W1/W2 and `finewiki` for W3/W4 and E3. Inputs follow the
 evaluation: natural-language movie questions for W1/W2 (e.g. "Who directed
-Inception?"), FineWiki article titles for W3/W4 (e.g. "1874–75 FA Cup"), and TPC-H
-parameter strings for W5/W6. The GPU workers must fit the 32B model.
+Inception?"), FineWiki article titles for W3/W4/E3 (e.g. "1874–75 FA Cup"), and TPC-H
+parameter strings for W5/W6. The GPU workers must fit the 32B model. The paper's
+runs use three GPU workers, a micro-batch of 256, 64 concurrent SQL statements, and
+the runtime switches `HALO_GPU_STREAMING=1 HALO_TAIL_STEAL=1 HALO_STEAL_BLOCKED=1
+HALO_GPU_AUTO=1` (see the top-level README).
 
 ## Differences from the evaluated templates
 
 - HTTP nodes declare `url`, `method`, `params`, and `latency_s` instead of `sleep_s`
-  alone, with the same means. W6's two HTTP nodes take only `tpch_params`, since the
-  request does not use `user_query`.
+  alone, with the same means and `coalesce: true` (the FineWiki category lookups
+  already called the mock API in the evaluation). W6's two HTTP nodes take only
+  `tpch_params`, since the request does not use `user_query`.
+- E3's category lookup passes the topic as `topic`, the mock API's parameter name.
 - Graph names and descriptions identify the workload; stale comments are gone; W6's
   query names drop the `_light_v3` suffix.
 - Prompts describe the inputs they receive, including each API payload.

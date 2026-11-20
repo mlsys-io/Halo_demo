@@ -1,11 +1,25 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from typing import Any, Callable, Mapping, Sequence
 
 PLACEHOLDER_PATTERN = re.compile(r"{{\s*([^}]+?)\s*}}")
 MISSING = object()
+
+_OFF_WORDS = ("0", "false", "no", "off")
+
+
+def parse_flag(raw: Any, default: bool) -> bool:
+    """A switch given as text or bool: empty or None gives ``default``; 0/false/no/off is False; anything else is True."""
+    text = "" if raw is None else str(raw).strip().lower()
+    return default if not text else text not in _OFF_WORDS
+
+
+def env_flag(name: str, default: bool) -> bool:
+    """``parse_flag`` of the environment variable ``name``."""
+    return parse_flag(os.getenv(name), default)
 
 
 def render_template(

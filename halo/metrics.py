@@ -1,87 +1,10 @@
 from __future__ import annotations
 
 import atexit
-import os
 import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, Optional
-
-
-@dataclass
-class _DBExplainAgg:
-    calls: int = 0
-    runtime_ms_sum: float = 0.0
-    planned_total_cost_sum: float = 0.0
-    planned_total_cost_count: int = 0
-    planned_total_cost_min: float | None = None
-    planned_total_cost_max: float | None = None
-    shared_hit_blocks_sum: int = 0
-    shared_read_blocks_sum: int = 0
-    local_hit_blocks_sum: int = 0
-    local_read_blocks_sum: int = 0
-
-    def add(
-        self,
-        *,
-        runtime_ms: float | None,
-        planned_total_cost: float | None,
-        shared_hit_blocks: int | None,
-        shared_read_blocks: int | None,
-        local_hit_blocks: int | None,
-        local_read_blocks: int | None,
-    ) -> None:
-        self.calls += 1
-        if runtime_ms is not None:
-            self.runtime_ms_sum += float(runtime_ms)
-        if planned_total_cost is not None:
-            value = float(planned_total_cost)
-            self.planned_total_cost_sum += value
-            self.planned_total_cost_count += 1
-            self.planned_total_cost_min = (
-                value
-                if self.planned_total_cost_min is None
-                else min(self.planned_total_cost_min, value)
-            )
-            self.planned_total_cost_max = (
-                value
-                if self.planned_total_cost_max is None
-                else max(self.planned_total_cost_max, value)
-            )
-        if shared_hit_blocks is not None:
-            self.shared_hit_blocks_sum += int(shared_hit_blocks)
-        if shared_read_blocks is not None:
-            self.shared_read_blocks_sum += int(shared_read_blocks)
-        if local_hit_blocks is not None:
-            self.local_hit_blocks_sum += int(local_hit_blocks)
-        if local_read_blocks is not None:
-            self.local_read_blocks_sum += int(local_read_blocks)
-
-
-@dataclass
-class _NodeMetricsAgg:
-    calls: int = 0
-    total_time_sum: float = 0.0
-    prepare_time_sum: float = 0.0
-    execute_time_sum: float = 0.0
-
-    def add(
-        self,
-        *,
-        total_time: float,
-        prepare_time: float,
-        execute_time: float,
-        count: int,
-    ) -> None:
-        self.calls += max(count, 0)
-        self.total_time_sum += max(total_time, 0.0)
-        self.prepare_time_sum += max(prepare_time, 0.0)
-        self.execute_time_sum += max(execute_time, 0.0)
-
-
-def _env_flag(name: str) -> bool:
-    value = (os.getenv(name) or "").strip().lower()
-    return value not in ("", "0", "false", "no")
 
 
 @dataclass
@@ -105,13 +28,6 @@ class MetricsTracker:
     worker_busy_time_by_id: Dict[str, float] = field(default_factory=dict)
     worker_meta_by_id: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     metadata: Dict[str, Any] = field(default_factory=dict)
-    db_explain_calls: int = 0
-    db_explain_by_query: Dict[str, _DBExplainAgg] = field(default_factory=dict)
-    db_explain_relations: Dict[str, int] = field(default_factory=dict)
-    db_explain_indexes: Dict[str, int] = field(default_factory=dict)
-    node_metrics_enabled: bool = field(default_factory=lambda: _env_flag("HALO_METRICS_NODE_STATS"))
-    node_metrics_by_node: Dict[str, _NodeMetricsAgg] = field(default_factory=dict)
-    node_metadata: Dict[str, Dict[str, str]] = field(default_factory=dict)
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     def start_run(self, name: str, total_queries: int) -> None:
@@ -135,13 +51,6 @@ class MetricsTracker:
             self.worker_busy_time_by_id.clear()
             self.worker_meta_by_id.clear()
             self.metadata.clear()
-            self.db_explain_calls = 0
-            self.db_explain_by_query.clear()
-            self.db_explain_relations.clear()
-            self.db_explain_indexes.clear()
-            self.node_metrics_enabled = _env_flag("HALO_METRICS_NODE_STATS")
-            self.node_metrics_by_node.clear()
-            self.node_metadata.clear()
 
     def start_batch(self) -> None:
         with self.lock:
@@ -219,76 +128,6 @@ class MetricsTracker:
         with self.lock:
             self.metadata[key] = value
 
-    def record_db_explain(
-        self,
-        query_key: str,
-        *,
-        runtime_ms: float | None,
-        planned_total_cost: float | None,
-        shared_hit_blocks: int | None,
-        shared_read_blocks: int | None,
-        local_hit_blocks: int | None,
-        local_read_blocks: int | None,
-        relations: Dict[str, int] | None = None,
-        indexes: Dict[str, int] | None = None,
-    ) -> None:
-        with self.lock:
-            self.db_explain_calls += 1
-            agg = self.db_explain_by_query.get(query_key)
-            if agg is None:
-                agg = _DBExplainAgg()
-                self.db_explain_by_query[query_key] = agg
-            agg.add(
-                runtime_ms=runtime_ms,
-                planned_total_cost=planned_total_cost,
-                shared_hit_blocks=shared_hit_blocks,
-                shared_read_blocks=shared_read_blocks,
-                local_hit_blocks=local_hit_blocks,
-                local_read_blocks=local_read_blocks,
-            )
-            if relations:
-                for name, weight in relations.items():
-                    self.db_explain_relations[name] = self.db_explain_relations.get(name, 0) + int(weight)
-            if indexes:
-                for name, weight in indexes.items():
-                    self.db_explain_indexes[name] = self.db_explain_indexes.get(name, 0) + int(weight)
-
-    def record_node_metrics(
-        self,
-        node_id: str,
-        *,
-        total_time: float,
-        prepare_time: float,
-        execute_time: float,
-        count: int = 1,
-        engine: str | None = None,
-        model: str | None = None,
-    ) -> None:
-        if not node_id or count <= 0:
-            return
-        with self.lock:
-            if not self.node_metrics_enabled:
-                return
-            agg = self.node_metrics_by_node.get(node_id)
-            if agg is None:
-                agg = _NodeMetricsAgg()
-                self.node_metrics_by_node[node_id] = agg
-            agg.add(
-                total_time=total_time,
-                prepare_time=prepare_time,
-                execute_time=execute_time,
-                count=count,
-            )
-            if engine or model:
-                meta = self.node_metadata.get(node_id)
-                if meta is None:
-                    meta = {}
-                    self.node_metadata[node_id] = meta
-                if engine:
-                    meta["engine"] = engine
-                if model:
-                    meta["model"] = model
-
     def end_run(self) -> None:
         with self.lock:
             if self.run_start is None:
@@ -323,13 +162,6 @@ class MetricsTracker:
                 if self.model_init_count
                 else None
             )
-            explain_calls = int(self.db_explain_calls)
-            explain_by_query = dict(self.db_explain_by_query)
-            explain_relations = dict(self.db_explain_relations)
-            explain_indexes = dict(self.db_explain_indexes)
-            node_metrics_enabled = bool(self.node_metrics_enabled)
-            node_metrics_by_node = dict(self.node_metrics_by_node)
-            node_metadata = dict(self.node_metadata)
 
         print("\n===== Halo_dev Metrics =====")
         print(f"Run: {self.run_name or 'unknown'}")
@@ -415,104 +247,6 @@ class MetricsTracker:
                     f"  kind={kind} workers={count} busy={kind_busy[kind]:.2f}s util={util_str}"
                 )
 
-        if node_metrics_enabled and node_metrics_by_node:
-            print("\n===== Node Metrics =====")
-            def _node_sort(item: tuple[str, _NodeMetricsAgg]) -> float:
-                return item[1].total_time_sum
-
-            for node_id, agg in sorted(node_metrics_by_node.items(), key=_node_sort, reverse=True):
-                avg_latency = (agg.execute_time_sum / agg.calls) if agg.calls else None
-                throughput = (agg.calls / agg.execute_time_sum) if agg.execute_time_sum > 0 else None
-                avg_latency_str = f"{avg_latency:.2f}s" if avg_latency is not None else "n/a"
-                throughput_str = f"{throughput:.2f} query/s" if throughput is not None else "n/a"
-                meta = node_metadata.get(node_id) or {}
-                info = []
-                engine = meta.get("engine")
-                model = meta.get("model")
-                if engine:
-                    info.append(f"engine={engine}")
-                if model:
-                    info.append(f"model={model}")
-                info_str = f" ({' '.join(info)})" if info else ""
-                print(
-                    f"  - {node_id}: count={agg.calls} "
-                    f"total={agg.total_time_sum:.2f}s "
-                    f"prepare={agg.prepare_time_sum:.2f}s "
-                    f"execute={agg.execute_time_sum:.2f}s "
-                    f"avg_latency={avg_latency_str} "
-                    f"throughput={throughput_str}{info_str}"
-                )
-
-        if explain_calls > 0:
-            # Snapshot-style summary (kept outside lock from here on).
-            print("\n===== DB EXPLAIN ANALYZE (BUFFERS) =====")
-            print(f"Explained statements: {explain_calls}")
-            unique = len(explain_by_query)
-            print(f"Unique query keys: {unique}")
-
-            total_hit = sum(agg.shared_hit_blocks_sum for agg in explain_by_query.values())
-            total_read = sum(agg.shared_read_blocks_sum for agg in explain_by_query.values())
-            denom = total_hit + total_read
-            hit_rate = (total_hit / denom) if denom > 0 else None
-            print(f"Shared buffers: hit={total_hit} read={total_read} hit_rate={(hit_rate if hit_rate is not None else 'n/a')}")
-
-            total_cost_sum = sum(agg.planned_total_cost_sum for agg in explain_by_query.values())
-            total_cost_count = sum(agg.planned_total_cost_count for agg in explain_by_query.values())
-            total_cost_min = min(
-                (agg.planned_total_cost_min for agg in explain_by_query.values() if agg.planned_total_cost_min is not None),
-                default=None,
-            )
-            total_cost_max = max(
-                (agg.planned_total_cost_max for agg in explain_by_query.values() if agg.planned_total_cost_max is not None),
-                default=None,
-            )
-            if total_cost_count > 0:
-                print(
-                    "Planned total cost: "
-                    f"avg={(total_cost_sum / total_cost_count):.2f} "
-                    f"min={(f'{total_cost_min:.2f}' if total_cost_min is not None else 'n/a')} "
-                    f"max={(f'{total_cost_max:.2f}' if total_cost_max is not None else 'n/a')}"
-                )
-
-            def avg_runtime(agg: _DBExplainAgg) -> float:
-                return (agg.runtime_ms_sum / agg.calls) if agg.calls else 0.0
-            def avg_cost(agg: _DBExplainAgg) -> float | None:
-                if agg.planned_total_cost_count <= 0:
-                    return None
-                return agg.planned_total_cost_sum / agg.planned_total_cost_count
-
-            top_n = 10
-            slowest = sorted(explain_by_query.items(), key=lambda kv: avg_runtime(kv[1]), reverse=True)[:top_n]
-            print(f"Top {min(top_n, len(slowest))} by avg runtime (ms):")
-            for key, agg in slowest:
-                avg_ms = avg_runtime(agg)
-                avg_cost_value = avg_cost(agg)
-                print(
-                    f"  - {key}: calls={agg.calls} avg_ms={avg_ms:.2f} "
-                    f"avg_cost={(f'{avg_cost_value:.2f}' if avg_cost_value is not None else 'n/a')} "
-                    f"shared_hit={agg.shared_hit_blocks_sum} shared_read={agg.shared_read_blocks_sum}"
-                )
-
-            top_read = sorted(explain_by_query.items(), key=lambda kv: kv[1].shared_read_blocks_sum, reverse=True)[:top_n]
-            print(f"Top {min(top_n, len(top_read))} by shared read blocks:")
-            for key, agg in top_read:
-                avg_ms = avg_runtime(agg)
-                print(
-                    f"  - {key}: calls={agg.calls} avg_ms={avg_ms:.2f} shared_read={agg.shared_read_blocks_sum}"
-                )
-
-            if explain_relations:
-                top_rel = sorted(explain_relations.items(), key=lambda kv: kv[1], reverse=True)[:top_n]
-                print(f"Top {min(top_n, len(top_rel))} relations by footprint:")
-                for name, weight in top_rel:
-                    print(f"  - {name}: {weight}")
-            if explain_indexes:
-                top_idx = sorted(explain_indexes.items(), key=lambda kv: kv[1], reverse=True)[:top_n]
-                print(f"Top {min(top_n, len(top_idx))} indexes by footprint:")
-                for name, weight in top_idx:
-                    print(f"  - {name}: {weight}")
-            print("======================================\n")
-
         print("============================\n")
 
 
@@ -544,10 +278,6 @@ def record_api_execution_time(duration: float, count: int = 1) -> None:
     _TRACKER.record_api_execution_time(duration, count)
 
 
-def record_http_execution_time(duration: float, count: int = 1) -> None:
-    _TRACKER.record_api_execution_time(duration, count)
-
-
 def record_llm_execution_time(
     duration: float,
     *,
@@ -572,52 +302,6 @@ def record_worker_busy_time(
 
 def add_metadata(key: str, value: Any) -> None:
     _TRACKER.add_metadata(key, value)
-
-
-def record_db_explain(
-    query_key: str,
-    *,
-    runtime_ms: float | None,
-    planned_total_cost: float | None,
-    shared_hit_blocks: int | None,
-    shared_read_blocks: int | None,
-    local_hit_blocks: int | None,
-    local_read_blocks: int | None,
-    relations: Dict[str, int] | None = None,
-    indexes: Dict[str, int] | None = None,
-) -> None:
-    _TRACKER.record_db_explain(
-        query_key,
-        runtime_ms=runtime_ms,
-        planned_total_cost=planned_total_cost,
-        shared_hit_blocks=shared_hit_blocks,
-        shared_read_blocks=shared_read_blocks,
-        local_hit_blocks=local_hit_blocks,
-        local_read_blocks=local_read_blocks,
-        relations=relations,
-        indexes=indexes,
-    )
-
-
-def record_node_metrics(
-    node_id: str,
-    *,
-    total_time: float,
-    prepare_time: float,
-    execute_time: float,
-    count: int = 1,
-    engine: str | None = None,
-    model: str | None = None,
-) -> None:
-    _TRACKER.record_node_metrics(
-        node_id,
-        total_time=total_time,
-        prepare_time=prepare_time,
-        execute_time=execute_time,
-        count=count,
-        engine=engine,
-        model=model,
-    )
 
 
 def end_run() -> None:

@@ -7,13 +7,13 @@ import re
 from typing import Any, Dict, List, Mapping, Sequence, Set, Tuple
 
 from .executor import template_level_ops
+from .loops import activity_fractions
 from .optimizers.dp import DPSolver, QuerySignature, WorkerState
 from .optimizers.topo_utils import default_worker_filter
 from .utils import http_cost
 from .optimizers import (
-    build_greedy_cost_plan,
-    build_min_switch_plan,
     build_continuous_milp_plan,
+    build_greedy_cost_plan,
     build_random_topo_plan,
     build_rr_topo_plan,
 )
@@ -77,6 +77,15 @@ class WorkerPoolConfig:
         return workers
 
 
+def _lineage_rho() -> float:
+    """Lineage factor rho of the cost model (paper Table 3): 0.9 unless ``HALO_RHO`` overrides it
+    (experiment switch; ``HALO_RHO=1`` removes the same-worker prefix-reuse discount)."""
+    raw = os.environ.get("HALO_RHO")
+    if raw is None or not raw.strip():
+        return 0.9
+    return float(raw)
+
+
 class GraphOptimizer:
     """Single-pass DP: jointly optimizes node order, worker binding, and query order."""
 
@@ -92,7 +101,6 @@ class GraphOptimizer:
         epoch_penalty_weight: float = 1.0,
         dp_cpu_load_cost_weight: float | None = None,
         dp_cpu_cost_mode: str | None = 'default',
-        dp_switch_penalty_weight: float | None = None,
         dp_gpu_cost_max_weight: float | None = None,
         dp_gpu_cost_sum_weight: float | None = None,
         dp_disable_epoch_batch_cost: bool = False,
@@ -120,6 +128,11 @@ class GraphOptimizer:
             self.dp_cpu_load_cost_weight = max(0.0, float(dp_cpu_load_cost_weight))
         else:
             self.dp_cpu_load_cost_weight = 1.0
+        # Ablation (default unset = unchanged): HALO_DP_CPU_COST_MODE=naive costs C_cpu by the count of
+        # upstream tool operators instead of the profiled tool costs.
+        env_cpu_cost_mode = (os.getenv("HALO_DP_CPU_COST_MODE") or "").strip()
+        if env_cpu_cost_mode:
+            dp_cpu_cost_mode = env_cpu_cost_mode
         if dp_cpu_cost_mode is not None:
             normalized = dp_cpu_cost_mode.strip().lower()
             if normalized not in ("default", "naive"):
@@ -162,16 +175,6 @@ class GraphOptimizer:
         self.dp_gpu_cost_sum_weight = max(0.0, float(sum_weight))
         self.dp_disable_epoch_batch_cost = bool(dp_disable_epoch_batch_cost)
         self.dp_disable_cpu_load_cost = bool(dp_disable_cpu_load_cost)
-        env_switch_weight = os.getenv("HALO_DP_SWITCH_PENALTY_WEIGHT")
-        if env_switch_weight is not None and env_switch_weight.strip() != "":
-            try:
-                self.dp_switch_penalty_weight = max(0.0, float(env_switch_weight))
-            except ValueError:
-                self.dp_switch_penalty_weight = 0.1
-        elif dp_switch_penalty_weight is not None:
-            self.dp_switch_penalty_weight = max(0.0, float(dp_switch_penalty_weight))
-        else:
-            self.dp_switch_penalty_weight = 0.1
         self.enable_post_refine = bool(enable_post_refine)
         
         # Cost-model knobs roughly calibrated from telemetry (20B model stats).
@@ -187,7 +190,18 @@ class GraphOptimizer:
             except ValueError:
                 return default
 
-        self._model_init_sec_per_b = _env_float("HALO_COST_MODEL_INIT_SEC_PER_B", 0.75)
+        # Model load time T_load(m) = c0 + c * |m| (seconds, |m| in billions of parameters).
+        # Defaults are the least-squares fit of 146 mid-run engine loads measured in the paper's
+        # end-to-end runs (3 H200 GPUs, Qwen3-14B/32B and gpt-oss-20b): c0 = 15.8 s (engine
+        # construction: torch.compile, engine init, CUDA-graph capture), c = 0.70 s/B (weights).
+        # The earlier, purely proportional model was c0 = 0, c = 0.75, first-load factor 0.5.
+        self._model_init_sec_per_b = _env_float("HALO_COST_MODEL_INIT_SEC_PER_B", 0.70)
+        self._model_init_fixed_sec = _env_float("HALO_COST_MODEL_INIT_FIXED_SEC", 15.8)
+        # Price of the first load on an empty GPU relative to a swap (the paper's "halved on an empty
+        # worker"). Kept at 0.5: the plans of the evaluated templates at N=1024 are then identical to
+        # the pre-calibration plans. Full price (1.0) matches the measured initial loads better
+        # (13.1 + 0.99|m| with three GPUs loading at once) but changes the W1/W3/W5 plans.
+        self._model_init_first_factor = _env_float("HALO_COST_MODEL_INIT_FIRST_FACTOR", 0.5)
         self._llm_base_sec_per_b = _env_float("HALO_COST_LLM_BASE_SEC_PER_B", 0.25)
         self._llm_input_sec = _env_float("HALO_COST_LLM_INPUT_SEC", 0.15)
         self._db_input_sec = _env_float("HALO_COST_DB_INPUT_SEC", 0.05)
@@ -196,11 +210,22 @@ class GraphOptimizer:
         # Number of input queries in the cost model (user queries in one batch/run).
         # Defaults to 1; build_plan can override it via input_query_count (runners usually pass --sample-count).
         self._input_query_count = 1
+        # Early-exit loops: how the operators of round k are costed.
+        #   HALO_LOOP_PLAN=expected (default): N * s_k expected active instances, where s_k comes from the
+        #       template prior (``expected_continue`` / ``continue_rate``) or HALO_LOOP_EXPECTED_CONTINUE
+        #       ("p1,p2,..": continue rates, overrides the prior); a loop without a prior is costed with N.
+        #   HALO_LOOP_PLAN=n: every round is costed with all N instances (the unrolled-DAG cost).
+        # Graphs without loops are unaffected.
+        self.loop_plan_mode = (os.getenv("HALO_LOOP_PLAN") or "expected").strip().lower()
+        if self.loop_plan_mode not in ("expected", "n"):
+            raise ValueError(f"HALO_LOOP_PLAN must be 'expected' or 'n' (got {self.loop_plan_mode!r}).")
+        self._node_activity: Dict[str, float] = {}
         self._validate_modes()
 
     def _normalize_scheduler_mode(self, mode: str) -> str:
         normalized = (mode or "").lower()
         aliases = {
+            "auto": "dp",  # the Optimizer is the DP at every query count; there is no fallback scheduler
             "random": "random_topo",
             "rand": "random_topo",
         }
@@ -210,16 +235,11 @@ class GraphOptimizer:
         allowed_plan = {"profiled", "baseline", "default"}
         if self.plan_mode not in allowed_plan:
             raise ValueError(f"Unsupported plan_mode '{self.plan_mode}'. Expected one of {allowed_plan}.")
-        allowed_scheduler = {"auto", "dp", "rr_topo", "random_topo", "greedy", "minswitch", "milp", "opwise"}
+        allowed_scheduler = {"dp", "rr_topo", "random_topo", "greedy", "milp", "opwise"}
         if self.scheduler_mode not in allowed_scheduler:
             raise ValueError(
                 f"Unsupported scheduler_mode '{self.scheduler_mode}'. Expected one of {allowed_scheduler}."
             )
-
-    def _resolve_auto_scheduler_mode(self, input_query_count: int) -> str:
-        if self.scheduler_mode != "auto":
-            return self.scheduler_mode
-        return "greedy" if input_query_count < 512 else "dp"
 
     def build_plan(
         self,
@@ -227,7 +247,11 @@ class GraphOptimizer:
         sample_contexts: Sequence[Mapping[str, Any]] | None = None,
         *,
         input_query_count: int | None = None,
+        initial_models: Mapping[str, str] | None = None,
     ) -> ExecutionPlan:
+        """``initial_models`` (GPU worker id -> ``llm_model_key`` resident on it) starts the DP scheduler from
+        the models the GPUs already hold, so a re-plan between mini-batches charges no load for them. ``None``
+        (default) plans from empty GPUs. Other schedulers ignore it."""
         profile_start = time.perf_counter()
         profile = self._profile_graph(graph, sample_contexts)
         plan_eval_duration = time.perf_counter() - profile_start
@@ -235,6 +259,12 @@ class GraphOptimizer:
         self._http_profile_latency = dict(profile.http_latencies_s)
         self._http_profile_samples = dict(profile.http_samples)
         self._processor_profile_latency = dict(profile.processor_latencies_s)
+
+        self._node_activity = {}
+        if self.loop_plan_mode == "expected":
+            raw_override = (os.getenv("HALO_LOOP_EXPECTED_CONTINUE") or "").strip()
+            override = [float(x) for x in raw_override.split(",") if x.strip()] if raw_override else None
+            self._node_activity = activity_fractions(graph, override)
 
         # Planning-time costs need a scale for the number of input queries:
         # - runners pass --sample-count, the number of queries processed in this run (preferred)
@@ -244,11 +274,6 @@ class GraphOptimizer:
             self._input_query_count = max(1, int(inferred))
         else:
             self._input_query_count = max(1, int(input_query_count))
-
-        requested_scheduler = self.scheduler_mode
-        resolved_scheduler = self._resolve_auto_scheduler_mode(self._input_query_count)
-        if requested_scheduler == "auto":
-            self.scheduler_mode = resolved_scheduler
 
         # When a graph mixes DB + HTTP nodes, ensure we have at least 2 CPU
         # workers so HTTP sleeps cannot stall DB dispatch on the same thread.
@@ -262,10 +287,6 @@ class GraphOptimizer:
         node_worker_options = self._node_worker_options(graph, workers, schedulable_ids)
 
         def _finalize_plan(plan: ExecutionPlan) -> ExecutionPlan:
-            if requested_scheduler == "auto":
-                plan.metadata["scheduler_mode_requested"] = requested_scheduler
-                plan.metadata["scheduler_mode_resolved"] = resolved_scheduler
-                self.scheduler_mode = requested_scheduler
             self._attach_profile_metadata(plan)
             # Template-level work is decided here, at compile time: operators with
             # template-stable arguments run once per batch.
@@ -311,16 +332,6 @@ class GraphOptimizer:
                 plan_eval_duration=plan_eval_duration,
                 node_worker_options=node_worker_options,
             ))
-        if self.scheduler_mode == "minswitch":
-            return _finalize_plan(self._build_min_switch_execution_plan(
-                graph=graph,
-                workers=workers,
-                dependencies=dependencies,
-                plan_choices=plan_choices,
-                schedulable_ids=schedulable_ids,
-                plan_eval_duration=plan_eval_duration,
-                node_worker_options=node_worker_options,
-            ))
         if self.scheduler_mode == "opwise":
             return _finalize_plan(self._build_data_parallel_execution_plan(
                 graph=graph,
@@ -339,13 +350,16 @@ class GraphOptimizer:
         # Dynamic-programming scheduler
         schedule_start = time.perf_counter()
         # Initialize worker states (cache/model window)
+        resident = dict(initial_models) if initial_models else {}
+        known_models = {m: i for i, m in enumerate(sorted({llm_model_key(n) for n in graph.nodes.values() if getattr(n, "model", None)}))}
         initial_worker_states = tuple(
             WorkerState(
                 worker_idx=idx,
-                last_model_id=-1,
+                # DP model ids are the sorted llm_model_keys of the graph (DPSolver._model_to_int); -1 = nothing loaded.
+                last_model_id=known_models.get(resident.get(wid), -1) if resident else -1,
                 last_node_id=-1,
             )
-            for idx, _ in enumerate(worker_ids)
+            for idx, wid in enumerate(worker_ids)
         )
 
         solver = DPSolver(
@@ -357,13 +371,13 @@ class GraphOptimizer:
             window_size=self.last_query_window,
             exec_cost_fn=self._exec_cost,
             cache_multiplier_fn=self._cache_multiplier,
+            cache_multiplier_floor=self._CACHE_MULTIPLIER_FLOOR,
             model_init_cost_fn=self._model_init_cost,
             llm_cache_bonus_fn=self._llm_cache_bonus,
             node_ids=schedulable_ids,
             epoch_penalty_fn=self._epoch_penalty,
             cpu_load_cost_weight=self.dp_cpu_load_cost_weight,
             cpu_cost_mode=self.dp_cpu_cost_mode,
-            switch_penalty_weight=self.dp_switch_penalty_weight,
             gpu_cost_max_weight=self.dp_gpu_cost_max_weight,
             gpu_cost_sum_weight=self.dp_gpu_cost_sum_weight,
             disable_epoch_batch_cost=self.dp_disable_epoch_batch_cost,
@@ -373,9 +387,10 @@ class GraphOptimizer:
             cpu_worker_ids=cpu_worker_ids,
             http_latency_s=self._http_profile_latency,
             processor_latency_s=self._processor_profile_latency,
+            node_weights=self._node_activity,
             debug_log=False,
         )
-        _, schedule, selected_plans = solver.solve(initial_worker_states)
+        plan_cost, schedule, selected_plans = solver.solve(initial_worker_states)
 
         tasks: List[ExecutionTask] = []
         for epoch, worker_id, node_id in schedule:
@@ -401,17 +416,22 @@ class GraphOptimizer:
                 "states_explored": solver._solve_calls,
                 "memo_entries": len(solver._memo),
                 "memo_hits": solver._memo_hits,
-                "best_cost": solver._global_best_cost,
+                # The chosen plan's cost under the cost model. ``_global_best_cost`` is the
+                # minimum over every memoized sub-state, not the plan's cost.
+                "best_cost": plan_cost,
+                "min_substate_cost": solver._global_best_cost,
             },
             "dp_cpu_load_cost_weight": self.dp_cpu_load_cost_weight,
             "dp_cpu_cost_mode": solver.cpu_cost_mode,
-            "dp_switch_penalty_weight": self.dp_switch_penalty_weight,
             "dp_gpu_cost_max_weight": self.dp_gpu_cost_max_weight,
             "dp_gpu_cost_sum_weight": self.dp_gpu_cost_sum_weight,
             "dp_disable_epoch_batch_cost": self.dp_disable_epoch_batch_cost,
             "dp_disable_cpu_load_cost": self.dp_disable_cpu_load_cost,
             "input_query_count": self._input_query_count,
         }
+        if self._node_activity:
+            metadata["loop_plan_mode"] = self.loop_plan_mode
+            metadata["loop_expected_active"] = dict(self._node_activity)
 
         plan = ExecutionPlan(
             workers=workers,
@@ -578,41 +598,6 @@ class GraphOptimizer:
         )
         return self._apply_post_refinements(plan, graph)
 
-    def _build_min_switch_execution_plan(
-        self,
-        *,
-        graph: GraphSpec,
-        workers: Mapping[str, Worker],
-        dependencies: Mapping[str, Sequence[str]],
-        plan_choices: Mapping[tuple[str, str], Sequence[QueryPlanChoice]] | None,
-        schedulable_ids: Sequence[str],
-        plan_eval_duration: float,
-        node_worker_options: Mapping[str, Sequence[str]],
-    ) -> ExecutionPlan:
-        schedule_start = time.perf_counter()
-        selected_plans = self._select_query_plan_defaults(plan_choices)
-        plan = build_min_switch_plan(
-            graph=graph,
-            workers=workers,
-            dependencies=dependencies,
-            schedulable_ids=schedulable_ids,
-            node_worker_options=node_worker_options,
-            plan_choices=plan_choices,
-            selected_query_plans=selected_plans,
-        )
-        schedule_duration = time.perf_counter() - schedule_start
-        plan.metadata.update(
-            {
-                "optimize_duration_s": plan_eval_duration + schedule_duration,
-                "planning_breakdown_s": {
-                    "plan_evaluation": plan_eval_duration,
-                    "scheduling": schedule_duration,
-                },
-                "scheduler_mode": self.scheduler_mode,
-            }
-        )
-        return self._apply_post_refinements(plan, graph)
-
     def _build_data_parallel_execution_plan(
         self,
         *,
@@ -706,14 +691,19 @@ class GraphOptimizer:
         - LLM (vLLM/SGLang): depends only on model size and the input query count (usually the runner's --sample-count)
         - DB: depends only on the input query count (the estimated cost comes from the query plan choice)
         - HTTP: uses profiler results (or falls back to the configured sleep/latency)
+        - Loop operators (``halo.loops``) with a prior are costed with the expected active
+          instances N * s_k instead of N (``self._node_activity``); the model-size term stays.
         """
+        active = getattr(self, "_node_activity", {}).get(node.id, 1.0)
+        n_queries = max(1, int(getattr(self, "_input_query_count", 1)))
+        n_eff = n_queries if active == 1.0 else n_queries * active
         if is_llm_engine(node.engine):
             size_b = self._model_size_b(node)
-            input_factor = self._llm_input_sec * max(1, int(getattr(self, "_input_query_count", 1)))
+            input_factor = self._llm_input_sec * n_eff
             return self._llm_base_sec_per_b * size_b + input_factor
         if node.engine == "http":
-            return self._http_exec_cost(node)
-        return self._db_input_sec * max(1, int(getattr(self, "_input_query_count", 1)))
+            return self._http_exec_cost(node) * active
+        return self._db_input_sec * n_eff
 
     def _greedy_score(self, node: Node, worker: Worker, load: int, last_model: str | None) -> float:
         """Greedy scheduler score: execution cost + switch cost + load cost."""
@@ -861,6 +851,9 @@ class GraphOptimizer:
         raw = choice.raw_cost if choice.raw_cost is not None else float("inf")
         return (float(cost), float(raw), choice.plan_id)
 
+    # Smallest SQL buffer-cache discount factor; also the proven floor handed to DPSolver's lower bound.
+    _CACHE_MULTIPLIER_FLOOR = 0.5
+
     # Coarse footprint-based cache discount
     def _cache_multiplier(self, window: Sequence[QuerySignature], choice: QueryPlanChoice) -> float:
         base_fp = choice.footprints or {}
@@ -874,7 +867,7 @@ class GraphOptimizer:
                     overlap += min(weight, base_fp[name])
         if overlap <= 0:
             return 1.0
-        return max(0.5, 1.0 - 0.01 * overlap)
+        return max(self._CACHE_MULTIPLIER_FLOOR, 1.0 - 0.01 * overlap)
 
     # Model initialization cost (LLM nodes only: vLLM / SGLang); last_model is an llm_model_key
     def _model_init_cost(self, node: Node, last_model: str | None) -> float:
@@ -882,18 +875,21 @@ class GraphOptimizer:
             return 0.0
         node_model = llm_model_key(node) or ""
         size_b = self._model_size_b(node)
-        if last_model is None:
-            return (self._model_init_sec_per_b * size_b) / 2.0
-        if last_model == node_model:
+        if last_model is not None and last_model == node_model:
             return 0.0
-        return self._model_init_sec_per_b * size_b
+        full = self._model_init_fixed_sec + self._model_init_sec_per_b * size_b
+        if last_model is None:
+            return full * self._model_init_first_factor
+        return full
 
-    # Cache benefit when parent and child run on the same worker
+    # Lineage factor: parent and child back to back on one worker. The callers (DPSolver._llm_bonus_cached,
+    # the MILP duration terms) apply it only when the child's model equals the worker's resident model
+    # (the model of ``last_node``); a model switch evicts the engine and with it the prefix cache.
     def _llm_cache_bonus(self, node: Node, last_node: str | None, parents: Sequence[str]) -> float:
         if not parents or not last_node:
             return 1.0
         if last_node in parents:
-            return 0.9
+            return _lineage_rho()
         return 1.0
 
     def _epoch_penalty(self, epoch: int) -> float:

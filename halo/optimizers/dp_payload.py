@@ -101,7 +101,6 @@ class RustPayload:
     enable_lower_bound_pruning: bool = True
     enable_worker_symmetry: bool = True
     gpu_batch_slack: int = 1
-    lower_bound_cost_factor: float = 0.2
 
     # --- Python callbacks the Rust backend has to keep crossing the GIL for
     cache_multiplier_fn: Callable[..., float] | None = None

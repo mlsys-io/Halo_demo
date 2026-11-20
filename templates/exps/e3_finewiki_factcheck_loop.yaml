@@ -1,0 +1,282 @@
+graph:
+  name: finewiki_factcheck_summary_loop_k3
+  description: >
+    Fact-checked page summary over FineWiki with a bounded refinement loop (5 LLM operators on
+    3 models, tools before and inside the loop). Pre-loop: SQL fetch of the page text by title,
+    category lookup over HTTP (local mock API), planner (Qwen3-32B) writes an outline and search terms. Loop body, at
+    most 3 rounds: writer (Qwen3-14B) drafts or revises; a full-text retrieval SQL keyed on the
+    writer's focus phrase; fact critic (Qwen3-32B, reads the retrieval) and completeness critic
+    (Qwen3-14B) run in parallel; a verdict gate (processor) answers YES when both approve, and an
+    instance leaves the loop then (exit_when). Post-loop: final answer (gpt-oss-20b).
+    Unrolled: 11 LLM + 3 retrieval SQL + 1 page SQL + 1 HTTP + 3 gates.
+
+  nodes:
+    - id: user_input
+      type: input
+      outputs:
+        - user_query
+
+    # ===== pre-loop tool: category lookup through the local mock API (coalesced, as in W3/W4) =====
+    - id: http_fw_category_pages
+      type: http
+      engine: http
+      url: http://127.0.0.1:8765/finewiki/categories
+      method: GET
+      params:
+        topic: "{{ user_query }}"
+        limit: 20
+      latency_s: 0.0253
+      coalesce: true
+      inputs:
+        - user_query
+      outputs:
+        - http_fw_category_pages
+
+    # ===== pre-loop: planner (Qwen/Qwen3-32B) + page-text SQL =====
+    - id: planner
+      type: inference
+      engine: vllm
+      model: Qwen/Qwen3-32B
+      db_queries:
+        - name: fw_page_text
+          sql: >
+            SELECT page_id, title, url, left(wikitext, 2000) AS page_text
+            FROM pages
+            WHERE in_language = 'en'
+              AND to_tsvector('english', coalesce(wikitext, ''))
+                  @@ plainto_tsquery('english', :title)
+              AND title = :title
+            LIMIT 1;
+          parameters:
+            title: "{{ user_query }}"
+      system_prompt: |
+        /no_think
+        You plan a fact-checked summary of the Wikipedia page named in user_query.
+        Use fw_page_text (the page) and http_fw_category_pages (its categories).
+        Write a short outline (3-5 bullet points) of what the summary must cover and
+        up to 4 search terms for verifying its claims.
+        Respond ONLY with:
+        {
+          "outline": "string",
+          "search_terms": "string"
+        }
+      inputs:
+        - user_query
+        - http_fw_category_pages
+      outputs:
+        - outline
+        - search_terms
+
+    # ===== loop body 1: writer (Qwen/Qwen3-14B) =====
+    - id: writer
+      type: inference
+      engine: vllm
+      model: Qwen/Qwen3-14B
+      system_prompt: |
+        /no_think
+        You write a fact-checked summary of the Wikipedia page named in user_query,
+        following the outline. If a previous draft and critiques are given, revise
+        the draft so that it addresses every critique; otherwise write a first draft
+        of 3-5 sentences. Then give "focus": the single most important claim of the
+        draft as a short search phrase (at most 6 words).
+        Respond ONLY with:
+        {
+          "draft": "string",
+          "focus": "string"
+        }
+      inputs:
+        - user_query
+        - outline
+        - draft
+        - fact_critique
+        - comp_critique
+      outputs:
+        - draft
+        - focus
+
+    # ===== loop body 2: fact critic (Qwen/Qwen3-32B) + retrieval tool =====
+    - id: fact_critic
+      type: inference
+      engine: vllm
+      model: Qwen/Qwen3-32B
+      db_queries:
+        - name: fw_factcheck_snippets
+          sql: >
+            SELECT page_id, title, url, left(wikitext, 600) AS excerpt
+            FROM pages
+            WHERE in_language = 'en'
+              AND to_tsvector('english', coalesce(wikitext, ''))
+                  @@ plainto_tsquery('english', :keyword)
+            ORDER BY date_modified DESC
+            LIMIT 10;
+          parameters:
+            keyword: "{{ focus }}"
+          required_inputs:
+            - focus
+      system_prompt: |
+        /no_think
+        You are the fact critic. Check the draft against fw_factcheck_snippets
+        (retrieved for the writer's focus phrase). Answer "APPROVED" unless a claim
+        of the draft is contradicted by the snippets; otherwise answer "REVISE" and
+        list the contradicted claims in "critique".
+        Do not explain your reasoning. Output only this JSON object, on one line, with the verdict first:
+        {"fact_verdict": "APPROVED" | "REVISE", "fact_critique": "string"}
+      inputs:
+        - user_query
+        - draft
+        - focus
+      outputs:
+        - fact_verdict
+        - fact_critique
+
+    # ===== loop body 3: completeness critic (Qwen/Qwen3-14B) =====
+    - id: completeness_critic
+      type: inference
+      engine: vllm
+      model: Qwen/Qwen3-14B
+      system_prompt: |
+        /no_think
+        You are the completeness critic. Compare the draft with the outline.
+        Answer "APPROVED" if the draft covers the main points of the outline;
+        otherwise answer "REVISE" and name the missing main points in "critique".
+        Do not explain your reasoning. Output only this JSON object, on one line, with the verdict first:
+        {"comp_verdict": "APPROVED" | "REVISE", "comp_critique": "string"}
+      inputs:
+        - user_query
+        - outline
+        - draft
+      outputs:
+        - comp_verdict
+        - comp_critique
+
+    # ===== loop body 4: verdict gate (CPU, no LLM): YES when both critics approve =====
+    - id: verdict_gate
+      type: processor
+      processor: all_match
+      config:
+        conditions:
+          - {input: fact_verdict, regex: '^\W*APPROVED\b'}
+          - {input: comp_verdict, regex: '^\W*APPROVED\b'}
+        on_true: "YES"
+        on_false: "NO"
+      inputs:
+        - fact_verdict
+        - comp_verdict
+      outputs:
+        - approved
+
+    # ===== post-loop: final answer (openai/gpt-oss-20b) =====
+    - id: final_answer
+      type: inference
+      engine: vllm
+      model: openai/gpt-oss-20b
+      system_prompt: |
+        You are the final answer assistant. Using the last draft (and the critics'
+        last critiques if it was not approved), give the final summary of the page
+        named in user_query in at most 5 sentences.
+        Respond ONLY with:
+        {
+          "final_answer": "string"
+        }
+      inputs:
+        - user_query
+        - draft
+        - approved
+        - fact_critique
+        - comp_critique
+      outputs:
+        - final_answer
+
+  edges:
+    - from: user_input
+      to: http_fw_category_pages
+      mapping:
+        user_query: "{{ user_query }}"
+
+    - from: user_input
+      to: planner
+      mapping:
+        user_query: "{{ user_query }}"
+
+    - from: http_fw_category_pages
+      to: planner
+      mapping:
+        http_fw_category_pages: "{{ http_fw_category_pages }}"
+
+    - from: planner
+      to: writer
+      mapping:
+        user_query: "{{ user_query }}"
+        outline: "{{ outline }}"
+
+    - from: writer
+      to: fact_critic
+      mapping:
+        user_query: "{{ user_query }}"
+        draft: "{{ draft }}"
+        focus: "{{ focus }}"
+
+    - from: writer
+      to: completeness_critic
+      mapping:
+        user_query: "{{ user_query }}"
+        draft: "{{ draft }}"
+
+    - from: planner
+      to: completeness_critic
+      mapping:
+        outline: "{{ outline }}"
+
+    - from: fact_critic
+      to: verdict_gate
+      mapping:
+        fact_verdict: "{{ fact_verdict }}"
+
+    - from: completeness_critic
+      to: verdict_gate
+      mapping:
+        comp_verdict: "{{ comp_verdict }}"
+
+    # back edges: both critiques feed the next round's writer
+    - from: fact_critic
+      to: writer
+      mapping:
+        fact_critique: "{{ fact_critique }}"
+
+    - from: completeness_critic
+      to: writer
+      mapping:
+        comp_critique: "{{ comp_critique }}"
+
+    - from: writer
+      to: final_answer
+      mapping:
+        user_query: "{{ user_query }}"
+        draft: "{{ draft }}"
+
+    - from: verdict_gate
+      to: final_answer
+      mapping:
+        approved: "{{ approved }}"
+
+    - from: fact_critic
+      to: final_answer
+      mapping:
+        fact_critique: "{{ fact_critique }}"
+
+    - from: completeness_critic
+      to: final_answer
+      mapping:
+        comp_critique: "{{ comp_critique }}"
+
+  loops:
+    - id: refine
+      nodes: [writer, fact_critic, completeness_critic, verdict_gate]
+      max_iterations: 3
+      # an instance leaves the loop after the round in which both critics approved
+      exit_when:
+        node: verdict_gate
+        output: approved
+        equals: "YES"
+      # planner prior (optional): P(instance does not exit after round k) for k = 1, 2.
+      expected_continue: [0.5, 0.5]

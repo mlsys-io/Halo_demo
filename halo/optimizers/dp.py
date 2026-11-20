@@ -1,8 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
-from functools import lru_cache
-import math
+from dataclasses import dataclass, replace as _dc_replace
 import os
 import time
 from typing import Callable, Dict, Iterable, List, Mapping, Sequence, Set, Tuple
@@ -39,6 +37,16 @@ def _read_int_env_or(default: int, name: str) -> int:
         return int(default)
 
 
+def plan_base_cost(choice: QueryPlanChoice, raw_cost_scale: float) -> float:
+    """The one SQL base-cost conversion: EXPLAIN ``raw_cost`` x scale, floored at 0.05 s; else the choice's
+    ``cost``; else 1.0. Used by the DP search, its lower bound and the Rust payload."""
+    if choice.raw_cost is not None:
+        return max(0.05, raw_cost_scale * float(choice.raw_cost))
+    if choice.cost is not None:
+        return float(choice.cost)
+    return 1.0
+
+
 # Signature of a single DB query, used for the cache multiplier
 @dataclass(frozen=True, slots=True)
 class QuerySignature:
@@ -63,13 +71,13 @@ class DPSolver:
 
     Each epoch:
       1. GPU side: pick a batch of ready LLM nodes (a feasible subgraph), enumerate GPU worker mappings,
-            and compute the LLM cost (exec_cost * llm_cache_bonus + model_init).
+         and compute the LLM cost (exec_cost * llm_cache_bonus + model_init).
       2. CPU side: from the GPU plan, add the CPU nodes this epoch needs and can run (no cost, no capacity limit).
       3. cpu load cost = the cumulative cost of the selected GPU nodes' DB queries
-            (EXPLAIN raw_cost/cost scaled by _raw_cost_scale * cache_multiplier),
-            plus the HTTP sleep cost of CPU nodes.
+         (EXPLAIN raw_cost/cost scaled by _raw_cost_scale * cache_multiplier),
+         plus the HTTP sleep cost of CPU nodes.
       4. Total cost per epoch = global_epoch_penalty + gpu_cost
-            + cpu_load_weight(epoch) * cpu_load_cost (cpu_load_cost already reflects ordering).
+         + cpu_load_weight(epoch) * cpu_load_cost (cpu_load_cost already reflects ordering).
       5. The deeper the topological depth of the selected GPU subgraph, the larger the extra depth penalty.
     """
 
@@ -95,7 +103,6 @@ class DPSolver:
         cpu_load_cost_weight: float | None = None,
         cpu_load_early_weight: float | None = None,
         cpu_cost_mode: str | None = None,
-        switch_penalty_weight: float | None = None,
         gpu_cost_max_weight: float | None = None,
         gpu_cost_sum_weight: float | None = None,
         disable_epoch_batch_cost: bool | None = None,
@@ -105,11 +112,12 @@ class DPSolver:
         cpu_worker_ids: Tuple[str, ...] | None = None,
         http_latency_s: Mapping[str, float] | None = None,
         processor_latency_s: Mapping[str, float] | None = None,
+        node_weights: Mapping[str, float] | None = None,
         enable_batch_shape_pruning: bool | None = None,
         gpu_batch_slack: int | None = None,
         enable_lower_bound_pruning: bool | None = None,
         enable_worker_symmetry: bool | None = None,
-        lower_bound_cost_factor: float | None = None,
+        cache_multiplier_floor: float | None = None,
         debug_log: bool | None = None,
         debug_every: int | None = None,
         prefer_rust: bool | None = None,
@@ -127,6 +135,13 @@ class DPSolver:
         )
         self._http_latency_s = dict(http_latency_s or {})
         self._processor_latency_s = dict(processor_latency_s or {})
+        # Expected fraction of the batch that executes a node (early-exit loops; default 1.0 = all N).
+        # It scales the node's CPU-channel charge (fixed latency, SQL plan costs); the GPU channel is
+        # scaled by ``exec_cost_fn``. Every lower-bound minimum below uses the same weight, so the bound
+        # stays admissible (a node with fewer expected instances has a proportionally smaller minimum).
+        self._node_weights = {k: float(v) for k, v in (node_weights or {}).items() if float(v) != 1.0}
+        if any(w < 0.0 for w in self._node_weights.values()):
+            raise ValueError("node_weights must be non-negative")
         self._epoch_penalty_fn = epoch_penalty_fn or (lambda epoch: 1.0)
 
         # Build the effective config: start from caller-provided ``config``
@@ -137,7 +152,6 @@ class DPSolver:
             "cpu_load_cost_weight": cpu_load_cost_weight,
             "cpu_load_early_weight": cpu_load_early_weight,
             "cpu_cost_mode": cpu_cost_mode,
-            "switch_penalty_weight": switch_penalty_weight,
             "gpu_cost_max_weight": gpu_cost_max_weight,
             "gpu_cost_sum_weight": gpu_cost_sum_weight,
             "disable_epoch_batch_cost": disable_epoch_batch_cost,
@@ -146,14 +160,13 @@ class DPSolver:
             "gpu_batch_slack": gpu_batch_slack,
             "enable_lower_bound_pruning": enable_lower_bound_pruning,
             "enable_worker_symmetry": enable_worker_symmetry,
-            "lower_bound_cost_factor": lower_bound_cost_factor,
+            "cache_multiplier_floor": cache_multiplier_floor,
             "debug_log": debug_log,
             "debug_every": debug_every,
             "prefer_rust": prefer_rust,
         }
         legacy_overrides = {k: v for k, v in legacy_overrides.items() if v is not None}
         base_config = config or DPSolverConfig()
-        from dataclasses import replace as _dc_replace
         if legacy_overrides:
             base_config = _dc_replace(base_config, **legacy_overrides)
         # Env vars override caller defaults but NOT explicit legacy kwargs.
@@ -228,6 +241,9 @@ class DPSolver:
         self._cpu_sink_ids = frozenset(nid for nid in self.node_ids if not self._is_gpu_node(nid) and not feeds_llm.get(nid, False))
         # Sinks and their CPU ancestors are scheduled as soon as possible; the closure is constant.
         self._cpu_sink_closure = frozenset(self._expand_cpu_parents(set(self._cpu_sink_ids)))
+        self._exec_cost_memo: Dict[Tuple[str, str], float] = {}
+        self._model_init_memo: Dict[Tuple[str, int], float] = {}
+        self._llm_bonus_memo: Dict[Tuple[str, int, Tuple[str, ...]], float] = {}
         self._cpu_cost_cache: Dict[str, float] = {}
         self._cpu_eligible_cache: Dict[str, Tuple[str, ...]] = {}
 
@@ -259,7 +275,11 @@ class DPSolver:
         self._node_id_to_int = dict(self.node_index)
         self._node_int_to_id = tuple(self.node_ids)
         self._parents_mask = self._build_parents_mask(self.dependencies)
-        self._gpu_parents_mask = self._build_parents_mask(self.dependencies, gpu_only=True)
+        # LLM precedence / depth go through CPU (tool, SQL, HTTP) operators: the projected LLM DAG has an
+        # edge A -> B whenever B is reachable from A through CPU-only operators (A -> tool -> B), besides
+        # the direct LLM -> LLM edges.
+        self._gpu_proj_parents = self._project_gpu_parents(topo)
+        self._gpu_parents_mask = self._build_gpu_parents_mask()
 
         # Model identity = llm_model_key (bare name for vLLM, engine-qualified otherwise).
         all_models = sorted(
@@ -307,7 +327,6 @@ class DPSolver:
                 ...
             ],
         ] = {}
-        self._lower_bound_cache: Dict[tuple[int, int], float] = {}
         self._window_sig_cache: Dict[Tuple[int, ...], Tuple[QuerySignature, ...]] = {}
         self._node_min_cost = self._precompute_node_min_cost()
         self._solve_calls = 0
@@ -357,6 +376,9 @@ class DPSolver:
             ],
         ] = {}
 
+        self._slot_cache: Dict[Tuple[WorkerState, ...], Tuple[Tuple[WorkerState, ...], Tuple[int, ...]]] = {}
+        self._init_lower_bound_tables()
+
     # ---- Read-only property aliases onto self.config ----------------
     # These keep all the legacy ``self.<weight>`` / ``self.<flag>`` call
     # sites in this file working without an invasive search-and-replace.
@@ -378,10 +400,6 @@ class DPSolver:
     @property
     def gpu_cost_sum_weight(self) -> float:
         return self.config.gpu_cost_sum_weight
-
-    @property
-    def switch_penalty_weight(self) -> float:
-        return self.config.switch_penalty_weight
 
     @property
     def _gpu_depth_cost_weight(self) -> float:
@@ -410,10 +428,6 @@ class DPSolver:
     @property
     def enable_worker_symmetry(self) -> bool:
         return self.config.enable_worker_symmetry
-
-    @property
-    def lower_bound_cost_factor(self) -> float:
-        return self.config.lower_bound_cost_factor
 
     @property
     def debug_log(self) -> bool:
@@ -452,7 +466,10 @@ class DPSolver:
                 for wid in self.worker_ids
             )
 
-        if self._rust_available and self._prefer_rust and self.cpu_cost_mode == "default":
+        if (
+            self._rust_available and self._prefer_rust and self.cpu_cost_mode == "default"
+            and not self._node_weights  # the Rust payload carries unweighted SQL plan costs
+        ):
             try:
                 return self._solve_with_rust(initial_worker_states)
             except Exception as exc:  # pragma: no cover
@@ -466,11 +483,7 @@ class DPSolver:
         return best_cost, schedule_rel, plans
 
     def _plan_base_cost(self, choice: QueryPlanChoice) -> float:
-        if choice.raw_cost is not None:
-            return max(0.05, self._raw_cost_scale * float(choice.raw_cost))
-        if choice.cost is not None:
-            return float(choice.cost)
-        return 1.0
+        return plan_base_cost(choice, self._raw_cost_scale)
 
     def _build_rust_input(self, initial_worker_states: Tuple[WorkerState, ...]) -> Dict[str, object]:
         """Build the dict sent into the Rust DP backend.
@@ -520,7 +533,12 @@ class DPSolver:
         ]
         payload.gpu_node_indices = [self.node_index[nid] for nid in self._gpu_node_ids]
         payload.db_node_indices = [self.node_index[nid] for nid in self._db_node_ids]
-        payload.parents_mask = list(self._parents_mask)
+        # The compiled core derives the in-epoch LLM depth from ``parents_mask``: LLM operators carry their
+        # projected LLM parents too (implied for feasibility: the CPU operator between them is already a parent).
+        payload.parents_mask = [
+            int(pm) | (int(self._gpu_parents_mask[i]) if self._is_gpu_node(nid) else 0)
+            for i, (nid, pm) in enumerate(zip(self.node_ids, self._parents_mask))
+        ]
         payload.gpu_parents_mask = list(self._gpu_parents_mask)
 
         # Pre-computed cost tables.
@@ -580,10 +598,12 @@ class DPSolver:
         payload.disable_cpu_load_cost = bool(cfg.disable_cpu_load_cost)
         payload.cpu_cost_mode = str(cfg.cpu_cost_mode)
         payload.enable_batch_shape_pruning = bool(self.enable_batch_shape_pruning)
-        payload.enable_lower_bound_pruning = bool(cfg.enable_lower_bound_pruning)
+        # The Rust core still carries the old (unsound) bound; it is NOT ported. Never enable it
+        # from the Python config -- the Rust search runs without lower-bound pruning (exact up to
+        # launch-size pruning).
+        payload.enable_lower_bound_pruning = False
         payload.enable_worker_symmetry = bool(cfg.enable_worker_symmetry)
         payload.gpu_batch_slack = int(cfg.gpu_batch_slack)
-        payload.lower_bound_cost_factor = float(cfg.lower_bound_cost_factor)
 
         # Python callbacks — passed unchanged for the GIL-crossing path.
         payload.cache_multiplier_fn = self.cache_multiplier_fn
@@ -661,6 +681,15 @@ class DPSolver:
                 for (e, canon_idx, nid) in cached_canon_sched
             ]
             return cached_cost, translated, cached_plans
+
+        # Compute in the canonical worker labeling: the equivalent workers' states are
+        # re-seated in a fixed (sorted) order, so that everything below -- including
+        # enumeration order, floating-point summation order and hence the tie-break among
+        # equal-cost branches -- is a pure function of the memo key. Otherwise the result of a
+        # state would depend on which worker permutation reached it first, i.e. on the
+        # traversal order, which pruning changes.
+        orig_worker_states = worker_states
+        worker_states, slot_to_rank = self._canonical_slot_states(worker_states, perm)
 
         best_cost = float("inf")
         best_schedule_rel: List[tuple[int, str, str]] = []
@@ -772,7 +801,7 @@ class DPSolver:
                 try:
                     return self._solve(
                         done_mask=done_mask,
-                        worker_states=worker_states,
+                        worker_states=orig_worker_states,
                         epoch_idx=epoch_idx,
                         allow_relax=False,
                     )
@@ -785,121 +814,189 @@ class DPSolver:
                 )
             raise RuntimeError("DP failed to find a valid schedule; check DAG dependencies.")
 
-        # Store schedule in canonical form (canonical worker idx instead of
-        # worker_id string), so future memo hits via a different worker
-        # permutation can translate to their own labels via ``perm``.
-        inv_perm = [0] * len(perm)
-        for canon_idx, orig_idx in enumerate(perm):
-            inv_perm[orig_idx] = canon_idx
+        # Store schedule in canonical form (canonical worker rank instead of worker_id string),
+        # so future memo hits via a different worker permutation can translate to their own
+        # labels via ``perm``. ``best_schedule_rel`` is in slot labeling; the caller gets it
+        # translated to its own labeling, exactly as a memo hit would.
         canon_schedule: List[tuple[int, int, str]] = [
-            (e, inv_perm[self.worker_index[wid]], nid)
+            (e, slot_to_rank[self.worker_index[wid]], nid)
             for (e, wid, nid) in best_schedule_rel
         ]
         self._memo[key] = (best_cost, canon_schedule, best_plans)
-        return best_cost, best_schedule_rel, best_plans
+        translated = [
+            (e, self._worker_id_by_idx[perm[canon_idx]], nid)
+            for (e, canon_idx, nid) in canon_schedule
+        ]
+        return best_cost, translated, best_plans
 
-    # === Simple lower bound (for branch-and-bound pruning) ===
+    # === Admissible lower bound (used for branch-and-bound pruning) ===
+
+    def _init_lower_bound_tables(self) -> None:
+        """Per-node minima used by ``_lower_bound_remaining`` (see its docstring for the proof).
+
+        Every minimum is taken over the *whole* set of values the corresponding factor can
+        take, so it never exceeds what ``_execute_node`` / ``_apply_cpu_load`` charge:
+          * ``_lb_gpu_tmin[v]``  = min_w exec(v,w) * min_bonus(v) + min_last_model model_init(v, last)
+            (lineage factor only on the inference part, model load kept separate and >= 0 when
+            the model is resident),
+          * ``_lb_cpu_min[u]``   = fixed latency (HTTP / processor: no cache discount), or the
+            sum over u's queries of min_plan base_cost * ``cache_multiplier_floor``
+            (SQL only), 0 when u has neither,
+          * ``_lb_naive[v]``     = ``_cpu_dep_counts[v]`` (cpu_cost_mode == "naive").
+        ``_lb_valid`` is False if a non-negativity assumption of the proof does not hold
+        (then the bound is disabled, not weakened).
+        """
+        self._lb_valid = True
+        floor = float(self.config.cache_multiplier_floor)
+        if not (floor >= 0.0):
+            floor = 0.0
+        self._lb_mult_floor = floor
+        gpu_ws = set(self.gpu_worker_ids)
+        gpu_last_nodes = [-1] + [self.node_index[n] for n in self._gpu_node_ids]
+        model_ids = [self._none_id] + list(range(len(self._model_int_to_name)))
+        self._lb_gpu_tmin: Dict[str, float] = {}
+        self._lb_cpu_min: Dict[str, float] = {}
+        self._lb_naive: Dict[str, float] = {}
+        for nid in self.node_ids:
+            node = self.graph.nodes[nid]
+            # ---- cost charged to the cpu-load channel (queries / fixed latency)
+            fixed = None if self._is_gpu_node(nid) else self._fixed_cpu_cost(node)
+            if fixed is not None:
+                cmin = float(fixed)
+            else:
+                cmin = 0.0
+                for query in getattr(node, "db_queries", ()) or ():
+                    choices = self.plan_choices.get((node.id, query.name)) or (self._fallback_choice,)
+                    cmin += min(self._plan_base_cost(c) for c in choices) * self._lb_mult_floor
+                cmin *= self._node_weights.get(nid, 1.0)
+            if cmin < 0.0:
+                self._lb_valid = False
+            self._lb_cpu_min[nid] = cmin
+            if not self._is_gpu_node(nid):
+                continue
+            self._lb_naive[nid] = float(self._cpu_dep_counts.get(nid, 0))
+            # ---- GPU channel: T(w,v) = exec(v,w) * bonus + model_init
+            parents = tuple(self.dependencies.get(nid, ()))
+            bonuses = {
+                (b if b > 0 else 1.0)
+                for b in (self._llm_bonus_cached(nid, last, parents) for last in gpu_last_nodes)
+            }
+            allowed = self.node_worker_options.get(nid, self.gpu_worker_ids)
+            execs = []
+            for wid in self.gpu_worker_ids:
+                if wid in allowed and wid in gpu_ws:
+                    try:
+                        execs.append(float(self._exec_cost_cached(nid, wid)))
+                    except Exception:
+                        pass
+            if not execs:
+                tmin = 0.0
+            else:
+                tmin = min(e * b for e in execs for b in bonuses)
+                tmin += min(float(self._model_init_cost_cached(nid, m)) for m in model_ids)
+                if min(execs) < 0.0 or tmin < 0.0:
+                    self._lb_valid = False
+            self._lb_gpu_tmin[nid] = tmin
+        if not self.disable_epoch_batch_cost:
+            for e in range(len(self.node_ids) + 2):
+                if float(self._epoch_penalty_fn(e)) < 0.0:
+                    self._lb_valid = False
+        self._lb_mask_cache: Dict[int, Tuple[int, int, float, float]] = {}
 
     def _lower_bound_remaining(self, done_mask: int, epoch_idx: int) -> float:
-        """Admissible lower bound on remaining cost from ``done_mask``.
+        """Admissible lower bound on the cost ``_solve(done_mask, ., epoch_idx)`` returns.
 
-        The epoch cost is the convex combination
-        ``max_w * makespan + sum_w * total_load`` plus per-epoch
-        regularizer. Two admissible bounds on the GPU portion:
+        Notation: G = remaining GPU operators, R = all remaining nodes, M = max(1, #GPU workers),
+        weights wmax/wsum (GPU max/sum), cw = cpu_load_cost_weight.  A schedule from this state
+        has K epochs, epoch i (0-based) has index epoch_idx+i and its cost is
+            pen(e) + wmax*max_w T_w + wsum*sum_w T_w + beta(e)*C_cpu + gamma*sum_{v in B} delta(v)
+        (``_solve``).  All five terms are >= 0, so the sum of lower bounds of the separate
+        terms (each over *all* K-epoch schedules) is a lower bound of the total:
 
-        (a) *Load LB* — ``max_w*(gpu_min_sum/M) + sum_w*gpu_min_sum``,
-            using the per-node minimum exec cost ``gpu_min_sum`` summed
-            over remaining GPU nodes and ``M`` GPUs. This is the exact
-            same combination the cost evaluates, applied to optimistic
-            per-node minima.
+        1. Epoch count.  ``_enumerate_gpu_batches`` caps a batch at max(1, #GPU workers)
+           operators and ``_gpu_assignments`` gives each its own worker, so an epoch finishes
+           <= M GPU operators: K >= ceil(G/M).  Every epoch finishes >= 1 node
+           (``_solve`` skips empty epochs): K >= 1 if R > 0.  Dependent operators may share an
+           epoch, so depth gives no further epoch bound.
+        2. Regularizer.  pen(e) >= 0 (checked at init), so sum_{i<K} pen(epoch_idx+i) >=
+           sum_{i<K_min} pen(epoch_idx+i).  (0 when ``disable_epoch_batch_cost``.)
+        3. GPU sum term.  Each remaining operator runs exactly once on one worker, with
+           T = exec(v,w)*bonus + model_init >= tmin(v) where the lineage bonus (the only factor
+           scaling the inference part) and the resident-model init are minimised separately, and
+           the best allowed GPU worker is taken.  Idle workers contribute 0 >= nothing.  Hence
+           sum_e sum_w T_w >= sum_v tmin(v).
+        4. GPU max term.  In an epoch, max_w T_w >= max_{v in B} tmin(v), and |B| <= M.  For any
+           partition of the G operators into batches of size <= M, sum_e max_B tmin >=
+           sum_{j>=0} t_(jM+1) with t sorted descending: the top jM+1 values cannot fit in j
+           batches, so the (j+1)-th largest batch maximum is >= t_(jM+1).  (This replaces the
+           old critical-path term: a chain of <= M operators can finish in ONE epoch on
+           different workers, so ``depth * min`` is not a bound.)
+        5. CPU term.  Every remaining node is executed exactly once and its cost enters
+           C_cpu: HTTP / processor nodes at their fixed latency (never discounted), SQL nodes
+           (and the own queries of a GPU operator) at >= sum_q min_plan base_cost *
+           cache_multiplier_floor (the SQL buffer-cache discount, SQL only).  The weight
+           beta(e)*cw with beta(e) = 1 + early/(1+e) is decreasing in e and every epoch finishes a
+           node, so e <= epoch_idx + R - 1 and the weight is >= cw*(1 + early/(epoch_idx+R)) (cw
+           when early == 0, 0 when ``disable_cpu_load_cost``).  C_cpu is *not* routed through
+           the GPU weights.  In ``naive`` mode C_cpu of an epoch is the sum of
+           ``_cpu_dep_counts`` over its GPU batch, so the per-node minimum is that count and
+           CPU-node costs are not counted.
+        6. Depth term gamma*sum delta >= 0: dropped (the DP may spread a chain over epochs,
+           which this bound does not price).  The switch penalty is not consumed by
+           ``_solve`` and is not part of the cost.
 
-        (b) *Critical-path LB* — the longest dependency chain through the
-            remaining GPU subgraph (in node count) times the cheapest
-            single-node cost; multiplied by ``max_w`` since some worker
-            is forced to run the chain end-to-end (it contributes to that
-            worker's makespan).
+        7. Early-exit loops (``node_weights``).  A loop operator executed by a fraction w < 1 of the
+           batch is charged w times its CPU cost (``_fixed_cpu_cost``, ``_query_plan_options``) and an
+           ``exec_cost_fn`` that already uses N*w instances.  Every per-node minimum above is taken with the
+           same factor (``_lb_cpu_min`` multiplies by w, ``_lb_gpu_tmin`` calls ``exec_cost_fn``), so each
+           still lower-bounds what is charged and steps 3-5 hold unchanged (w >= 0 is checked at init).
 
-        Returns ``penalty_lb + max(load_lb, cp_lb)``. The previous version
-        used ``0.2 * gpu_min_sum / M`` which is admissible but ~5-8×
-        looser than (a) alone; pruning was correspondingly less effective.
+        The result is scaled by (1 - 1e-9) against floating-point rounding.  ``-inf`` (no
+        pruning) is returned if a non-negativity assumption failed at init.
         """
         if not self.enable_lower_bound_pruning:
             return 0.0
-
-        cached = self._lower_bound_cache.get((done_mask, epoch_idx))
-        if cached is not None:
-            return cached
-
-        remaining_gpu_nodes = [
-            nid for nid in self._gpu_node_ids if not self._is_done(done_mask, nid)
-        ]
-        remaining_cpu_count = sum(
-            1 for nid in self._db_node_ids if not self._is_done(done_mask, nid)
-        )
-        if not remaining_gpu_nodes and remaining_cpu_count == 0:
-            self._lower_bound_cache[(done_mask, epoch_idx)] = 0.0
+        if not self._lb_valid:
+            return float("-inf")
+        entry = self._lb_mask_cache.get(done_mask)
+        if entry is None:
+            M = max(1, len(self.gpu_worker_ids))
+            g_t: List[float] = []
+            cpu_sum = 0.0
+            r_total = 0
+            naive = self.cpu_cost_mode == "naive"
+            for nid in self.node_ids:
+                if self._is_done(done_mask, nid):
+                    continue
+                r_total += 1
+                if self._is_gpu_node(nid):
+                    g_t.append(self._lb_gpu_tmin[nid])
+                    cpu_sum += self._lb_naive[nid] if naive else self._lb_cpu_min[nid]
+                elif not naive:
+                    cpu_sum += self._lb_cpu_min[nid]
+            g_t.sort(reverse=True)
+            max_term = sum(g_t[0::M])
+            gpu_lb = self.gpu_cost_max_weight * max_term + self.gpu_cost_sum_weight * sum(g_t)
+            entry = (len(g_t), r_total, gpu_lb, cpu_sum)
+            self._lb_mask_cache[done_mask] = entry
+        n_gpu, r_total, gpu_lb, cpu_sum = entry
+        if r_total == 0:
             return 0.0
-
         M = max(1, len(self.gpu_worker_ids))
-        min_epoch_gpu = (
-            math.ceil(len(remaining_gpu_nodes) / M) if remaining_gpu_nodes else 0
-        )
-        min_epoch_cpu = 1 if remaining_cpu_count else 0
-        min_epochs = max(min_epoch_gpu, min_epoch_cpu)
-
-        # (a) Load LB
-        gpu_min_sum = sum(
-            self._node_min_cost.get(nid, 0.0) for nid in remaining_gpu_nodes
-        )
-        load_lb = (
-            self.gpu_cost_max_weight * (gpu_min_sum / M)
-            + self.gpu_cost_sum_weight * gpu_min_sum
-        )
-
-        # (b) Critical-path LB
-        cp_lb = 0.0
-        if remaining_gpu_nodes:
-            cp_depth = self._remaining_gpu_critical_depth(remaining_gpu_nodes)
-            if cp_depth > 0:
-                min_per_node = min(
-                    self._node_min_cost.get(nid, 0.0) for nid in remaining_gpu_nodes
-                )
-                cp_lb = self.gpu_cost_max_weight * cp_depth * min_per_node
-
+        k_min = max(-(-n_gpu // M), 1)
         if self.disable_epoch_batch_cost:
-            penalty_lb = 0.0
+            pen_lb = 0.0
         else:
-            penalty_lb = sum(
-                float(self._epoch_penalty_fn(epoch_idx + i)) for i in range(min_epochs)
-            )
-
-        lb = penalty_lb + max(load_lb, cp_lb)
-        self._lower_bound_cache[(done_mask, epoch_idx)] = lb
-        return lb
-
-    def _remaining_gpu_critical_depth(self, remaining_gpu_nodes: List[str]) -> int:
-        """Longest dependency chain (in nodes) restricted to the remaining
-        GPU subgraph. Depth 1 means a single node with no remaining-GPU
-        parent."""
-        if not remaining_gpu_nodes:
-            return 0
-        node_set = set(remaining_gpu_nodes)
-        depth_cache: Dict[str, int] = {}
-
-        def chain(nid: str) -> int:
-            cached = depth_cache.get(nid)
-            if cached is not None:
-                return cached
-            best = 1
-            for parent in self.dependencies.get(nid, ()):
-                if parent in node_set:
-                    candidate = 1 + chain(parent)
-                    if candidate > best:
-                        best = candidate
-            depth_cache[nid] = best
-            return best
-
-        return max(chain(nid) for nid in remaining_gpu_nodes)
+            pen_lb = sum(float(self._epoch_penalty_fn(epoch_idx + i)) for i in range(k_min))
+        if self.disable_cpu_load_cost:
+            cpu_lb = 0.0
+        else:
+            w = self.cpu_load_cost_weight
+            if self.cpu_load_early_weight > 0:
+                w *= 1.0 + self.cpu_load_early_weight / float(epoch_idx + r_total)
+            cpu_lb = w * cpu_sum
+        lb = pen_lb + gpu_lb + cpu_lb
+        return lb * (1.0 - 1e-9)
 
     def _precompute_cpu_dep_counts(self) -> Dict[str, int]:
         counts: Dict[str, int] = {}
@@ -1047,7 +1144,7 @@ class DPSolver:
         self._assignment_outcomes_cache[cache_key] = results_tuple
         yield from results_tuple
 
-    # === All execution options of a node on a worker (LLM or DB) ===
+    # === LLM operator on a GPU worker: all execution outcomes ===
 
     def _execute_node(
         self,
@@ -1063,52 +1160,35 @@ class DPSolver:
             Tuple[int, ...],
         ]
     ]:
+        """The ways an LLM operator can run on a GPU worker: one outcome per plan combination of its own
+        SQL queries. CPU operators never reach here (``_apply_cpu_load`` charges them)."""
         node = self.graph.nodes[node_id]
         parents = tuple(self.dependencies.get(node_id, []))
 
         worker_id = self._worker_id_by_idx[state.worker_idx]
-        worker = self.workers[worker_id]
-        last_model = self._model_from_id(state.last_model_id)
-        last_node = self._node_from_id(state.last_node_id)
 
-        # LLM and DB both use exec_cost_fn; the DB estimated cost comes from the query plan.
         exec_cost = self._exec_cost_cached(node_id, worker_id)
         model_cost = self._model_init_cost_cached(node_id, state.last_model_id)
         bonus_multiplier = self._llm_bonus_cached(node_id, state.last_node_id, parents)
         if bonus_multiplier <= 0:
             bonus_multiplier = 1.0
 
-        if self._is_gpu_node(node_id):
-            # LLM nodes: accumulate LLM cost and cpu load cost separately
-            base_cost = exec_cost * bonus_multiplier + model_cost
-            queries = getattr(node, "db_queries", []) or []
-            if not queries:
-                new_state = WorkerState(
-                    worker_idx=state.worker_idx,
-                    last_model_id=self._model_to_id(llm_model_key(node), fallback=state.last_model_id),
-                    last_node_id=self._node_id_to_int[node.id],
-                )
-                yield base_cost, 0.0, new_state, {}, enter_window
-                return
-
-            options = self._query_plan_options(node, enter_window)
-            for query_cost, exit_window, plan_seq in options:
-                new_state = WorkerState(
-                    worker_idx=state.worker_idx,
-                    last_model_id=self._model_to_id(llm_model_key(node), fallback=state.last_model_id),
-                    last_node_id=self._node_id_to_int[node.id],
-                )
-                plan_map = {(node.id, q_name): choice for q_name, choice in plan_seq}
-                yield base_cost, query_cost, new_state, plan_map, exit_window
-            return
-
-        # Non-GPU nodes: no cost and no window update (filled in automatically on CPU)
+        # LLM cost and cpu load cost are accumulated separately.
+        base_cost = exec_cost * bonus_multiplier + model_cost
         new_state = WorkerState(
             worker_idx=state.worker_idx,
-            last_model_id=state.last_model_id,
+            last_model_id=self._model_to_id(llm_model_key(node), fallback=state.last_model_id),
             last_node_id=self._node_id_to_int[node.id],
         )
-        yield 0.0, 0.0, new_state, {}, enter_window
+        queries = getattr(node, "db_queries", []) or []
+        if not queries:
+            yield base_cost, 0.0, new_state, {}, enter_window
+            return
+
+        options = self._query_plan_options(node, enter_window)
+        for query_cost, exit_window, plan_seq in options:
+            plan_map = {(node.id, q_name): choice for q_name, choice in plan_seq}
+            yield base_cost, query_cost, new_state, plan_map, exit_window
 
     # === DB queries: iterate over plan combinations (currently one query per node); the window is valid only within an epoch ===
 
@@ -1142,7 +1222,7 @@ class DPSolver:
             ] = []
             for base_cost, window, plan_seq in outcomes:
                 for choice in choices:
-                    q_cost = self._query_cost(window, choice)
+                    q_cost = self._query_cost(window, choice) * self._node_weights.get(node.id, 1.0)
                     next_window = self._append_window(window, node.id, query.name, choice)
                     next_outcomes.append(
                         (base_cost + q_cost, next_window, plan_seq + ((query.name, choice),))
@@ -1158,12 +1238,7 @@ class DPSolver:
         window: Tuple[int, ...],
         choice: QueryPlanChoice,
     ) -> float:
-        if choice.raw_cost is not None:
-            base = max(0.05, self._raw_cost_scale * float(choice.raw_cost))
-        elif choice.cost is not None:
-            base = float(choice.cost)
-        else:
-            base = 1.0
+        base = self._plan_base_cost(choice)
         return base * self.cache_multiplier_fn(self._window_signatures(window), choice)
 
     def _append_window(
@@ -1194,7 +1269,7 @@ class DPSolver:
         indeg: Dict[str, int] = {nid: 0 for nid in selected_list}
         children: Dict[str, List[str]] = {nid: [] for nid in selected_list}
         for nid in selected_list:
-            for parent in self.dependencies.get(nid, ()):
+            for parent in self._gpu_proj_parents.get(nid, ()):
                 if parent not in selected:
                     continue
                 indeg[nid] += 1
@@ -1262,10 +1337,11 @@ class DPSolver:
 
     def _fixed_cpu_cost(self, node: Node) -> float | None:
         """Profiled (or declared) latency of an HTTP / processor node; None for DB nodes."""
+        weight = self._node_weights.get(node.id, 1.0)
         if node.engine == "http":
-            return http_cost(node, self._http_latency_s)
+            return http_cost(node, self._http_latency_s) * weight
         if node.type == "processor":
-            return self._processor_latency_s.get(node.id, 0.0)
+            return self._processor_latency_s.get(node.id, 0.0) * weight
         return None
 
     def _order_cpu_nodes_by_parent_depth(
@@ -1340,6 +1416,39 @@ class DPSolver:
         self._window_sig_cache[window] = sigs
         return sigs
 
+    def _project_gpu_parents(self, topo: Sequence[str]) -> Dict[str, Tuple[str, ...]]:
+        """LLM operator -> its LLM predecessors in the projected DAG (direct, or through CPU-only chains)."""
+        node_set = set(self.node_ids)
+        reach: Dict[str, Set[str]] = {}  # CPU node -> LLM operators that reach it through CPU-only paths
+        proj: Dict[str, Tuple[str, ...]] = {}
+        for nid in topo:
+            if nid not in node_set:
+                continue
+            acc: Set[str] = set()
+            for parent in self.dependencies.get(nid, ()):
+                if parent not in node_set:
+                    continue
+                if self._is_gpu_node(parent):
+                    acc.add(parent)
+                else:
+                    acc |= reach.get(parent, set())
+            if self._is_gpu_node(nid):
+                proj[nid] = tuple(sorted(acc, key=self.node_index.__getitem__))
+            else:
+                reach[nid] = acc
+        return proj
+
+    def _build_gpu_parents_mask(self) -> Tuple[int, ...]:
+        """GPU-parent masks: projected LLM parents for LLM operators, direct LLM parents for CPU ones."""
+        direct = self._build_parents_mask(self.dependencies, gpu_only=True)
+        masks = list(direct)
+        for nid, parents in self._gpu_proj_parents.items():
+            mask = 0
+            for parent in parents:
+                mask |= 1 << self.node_index[parent]
+            masks[self.node_index[nid]] = mask
+        return tuple(masks)
+
     def _build_parents_mask(
         self, deps: Mapping[str, Sequence[str]], gpu_only: bool = False
     ) -> Tuple[int, ...]:
@@ -1356,28 +1465,43 @@ class DPSolver:
             masks[idx] = mask
         return tuple(masks)
 
-    @lru_cache(maxsize=None)
+    # Per-instance caches (plain dicts owned by the solver; nothing outlives it).
     def _exec_cost_cached(self, node_id: str, worker_id: str) -> float:
-        node = self.graph.nodes[node_id]
-        worker = self.workers[worker_id]
-        return float(self.exec_cost_fn(node, worker))
+        key = (node_id, worker_id)
+        value = self._exec_cost_memo.get(key)
+        if value is None:
+            value = float(self.exec_cost_fn(self.graph.nodes[node_id], self.workers[worker_id]))
+            self._exec_cost_memo[key] = value
+        return value
 
-    @lru_cache(maxsize=None)
     def _model_init_cost_cached(self, node_id: str, last_model_id: int) -> float:
-        node = self.graph.nodes[node_id]
-        last_model = self._model_from_id(last_model_id)
-        return float(self.model_init_cost_fn(node, last_model))
+        key = (node_id, last_model_id)
+        value = self._model_init_memo.get(key)
+        if value is None:
+            node = self.graph.nodes[node_id]
+            value = float(self.model_init_cost_fn(node, self._model_from_id(last_model_id)))
+            self._model_init_memo[key] = value
+        return value
 
-    @lru_cache(maxsize=None)
     def _llm_bonus_cached(
         self,
         node_id: str,
         last_node_id: int,
         parents: Tuple[str, ...],
     ) -> float:
-        node = self.graph.nodes[node_id]
-        last_node = self._node_from_id(last_node_id)
-        return float(self.llm_cache_bonus_fn(node, last_node, parents))
+        key = (node_id, last_node_id, parents)
+        value = self._llm_bonus_memo.get(key)
+        if value is None:
+            node = self.graph.nodes[node_id]
+            last_node = self._node_from_id(last_node_id)
+            if last_node is not None and llm_model_key(self.graph.nodes[last_node]) != llm_model_key(node):
+                # Lineage (prefix reuse) needs the model resident on the worker: the worker's resident model
+                # is the model of its last operator, so a different model means an evicted engine, no discount.
+                value = 1.0
+            else:
+                value = float(self.llm_cache_bonus_fn(node, last_node, parents))
+            self._llm_bonus_memo[key] = value
+        return value
 
     # === Worker symmetry elimination ===
 
@@ -1409,6 +1533,41 @@ class DPSolver:
         perm = tuple(t[1] for t in indexed)
         self._canonical_cache[worker_states] = (canon_sigs, perm)
         return canon_sigs, perm
+
+    def _canonical_slot_states(
+        self,
+        worker_states: Tuple[WorkerState, ...],
+        perm: Tuple[int, ...],
+    ) -> Tuple[Tuple[WorkerState, ...], Tuple[int, ...]]:
+        """Re-seat the sorted (canonical) worker states into worker slots.
+
+        Rank ``r`` of the sorted signatures goes to the ``j``-th lowest worker index of its
+        (kind, capacity) group, ``j`` being its position within that group (signatures sort by
+        kind and capacity first, so a group is a contiguous rank range). The result depends
+        only on the canonical key. Returns ``(slot_states, slot_to_rank)``.
+        """
+        cached = self._slot_cache.get(worker_states)
+        if cached is not None:
+            return cached
+        groups: Dict[Tuple, List[int]] = {}
+        for i in range(len(worker_states)):
+            w = self.workers[self._worker_id_by_idx[i]]
+            groups.setdefault((w.kind, float(w.capacity)), []).append(i)
+        group_pos: Dict[Tuple, int] = {}
+        slot_states: List[WorkerState | None] = [None] * len(worker_states)
+        slot_to_rank = [0] * len(worker_states)
+        for rank, orig in enumerate(perm):
+            w = self.workers[self._worker_id_by_idx[orig]]
+            g = (w.kind, float(w.capacity))
+            j = group_pos.get(g, 0)
+            group_pos[g] = j + 1
+            slot = groups[g][j]
+            st = worker_states[orig]
+            slot_states[slot] = WorkerState(worker_idx=slot, last_model_id=st.last_model_id, last_node_id=st.last_node_id)
+            slot_to_rank[slot] = rank
+        result = (tuple(slot_states), tuple(slot_to_rank))  # type: ignore[arg-type]
+        self._slot_cache[worker_states] = result
+        return result
 
     def _worker_signature(self, worker_idx: int, state: WorkerState) -> Tuple:
         worker = self.workers[self._worker_id_by_idx[worker_idx]]
@@ -1467,7 +1626,7 @@ class DPSolver:
         pending_set = set(pending_list)
         in_deg = {nid: 0 for nid in pending_list}
         for nid in pending_list:
-            for parent in self.dependencies.get(nid, []):
+            for parent in self._gpu_proj_parents.get(nid, ()):
                 if parent in pending_set:
                     in_deg[nid] += 1
         queue = [nid for nid in pending_list if in_deg[nid] == 0]
@@ -1476,7 +1635,7 @@ class DPSolver:
             nid = queue.pop(0)
             topo.append(nid)
             for child in pending_list:
-                if nid in self.dependencies.get(child, []):
+                if nid in self._gpu_proj_parents.get(child, ()):
                     in_deg[child] -= 1
                     if in_deg[child] == 0:
                         queue.append(child)
@@ -1594,7 +1753,7 @@ class DPSolver:
         for query in getattr(node, "db_queries", ()) or ():
             choices = self.plan_choices.get((node.id, query.name)) or (self._fallback_choice,)
             total += min(self._plan_base_cost(choice) for choice in choices)
-        return total
+        return total * self._node_weights.get(node.id, 1.0)
 
     def _cpu_cost_estimate(self, node_id: str) -> float:
         """Estimate a CPU node's cost (profiled latency for HTTP/processor; sum of each query's cheapest plan for DB)."""

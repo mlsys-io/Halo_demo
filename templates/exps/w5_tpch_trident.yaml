@@ -95,7 +95,8 @@ graph:
         shipmode: "{{ tpch_params.shipmode }}"
         shipmode2: "{{ tpch_params.shipmode2 }}"
         year: "{{ tpch_params.year }}"
-      latency_s: 6
+      latency_s: 1.34
+      coalesce: true
       inputs:
         - tpch_params
       outputs:
@@ -108,7 +109,8 @@ graph:
       method: GET
       params:
         year: "{{ tpch_params.year }}"
-      latency_s: 6
+      latency_s: 13.69
+      coalesce: true
       inputs:
         - tpch_params
       outputs:

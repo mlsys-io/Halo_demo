@@ -44,7 +44,8 @@ graph:
       params:
         keyword: "{{ search_keyword }}"
         limit: 25
-      latency_s: 3
+      latency_s: 0.497
+      coalesce: true
       inputs:
         - search_keyword
       outputs:
@@ -59,7 +60,8 @@ graph:
         keyword: "{{ search_keyword }}"
         since: 2000
         limit: 15
-      latency_s: 3
+      latency_s: 0.356
+      coalesce: true
       inputs:
         - search_keyword
       outputs:

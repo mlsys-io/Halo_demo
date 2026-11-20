@@ -194,7 +194,8 @@ graph:
       params:
         segment: "{{ tpch_params.segment }}"
         year: "{{ tpch_params.year }}"
-      latency_s: 6
+      latency_s: 2.57
+      coalesce: true
       inputs: [tpch_params]
       outputs: [http_s1_q3_q3_segment_revenue]
 
@@ -207,7 +208,8 @@ graph:
         shipmode: "{{ tpch_params.shipmode }}"
         shipmode2: "{{ tpch_params.shipmode2 }}"
         year: "{{ tpch_params.year }}"
-      latency_s: 6
+      latency_s: 1.33
+      coalesce: true
       inputs: [tpch_params]
       outputs: [http_s1_q3_q12_shipmode_priority]
 

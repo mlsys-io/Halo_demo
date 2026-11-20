@@ -624,7 +624,12 @@ def build_continuous_milp_plan(
                     if pvar is None:
                         continue
                     last_model = llm_model_key(graph.nodes[prev])
-                    bonus = float(llm_cache_bonus_fn(node, prev, deps.get(node_id, ())))
+                    # lineage discount only when the predecessor's model is the resident one (as in the DP)
+                    bonus = (
+                        float(llm_cache_bonus_fn(node, prev, deps.get(node_id, ())))
+                        if last_model == llm_model_key(node)
+                        else 1.0
+                    )
                     cost = (
                         float(exec_cost_fn(node, workers[wid])) * bonus
                         + float(model_init_cost_fn(node, last_model))
@@ -920,17 +925,11 @@ def build_continuous_milp_plan(
             used_epochs.append(extra_epoch)
             extra_epoch += 1
     else:
-        epoch_quantum_env = os.getenv("HALO_MILP_EPOCH_QUANTUM", "").strip()
-        if epoch_quantum_env:
-            try:
-                epoch_quantum = max(1e-6, float(epoch_quantum_env))
-            except ValueError:
-                epoch_quantum = max(1e-3, 0.25 * median_dur)
-        else:
-            epoch_quantum = max(1e-3, 0.25 * median_dur)
-            # If durations are degenerate, fall back to a fraction of makespan.
-            if epoch_quantum <= 0:
-                epoch_quantum = max(1e-3, makespan_val / max(1, len(worker_ids) * 4))
+        # Graph without LLM operators (CPU-only): bucket the start times by a quantum.
+        epoch_quantum = max(1e-3, 0.25 * median_dur)
+        # If durations are degenerate, fall back to a fraction of makespan.
+        if epoch_quantum <= 0:
+            epoch_quantum = max(1e-3, makespan_val / max(1, len(worker_ids) * 4))
 
         epoch_by_node = {}
         for nid in node_ids:

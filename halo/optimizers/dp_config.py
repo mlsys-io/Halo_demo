@@ -85,16 +85,6 @@ class DPSolverConfig:
     """Weight on sum-over-GPUs cost (throughput-like)."""
     gpu_depth_cost_weight: float = 1.0
     """Penalty per unit of GPU-subgraph depth selected in an epoch."""
-    epoch_penalty_weight: float = 1.0
-    """Scalar multiplier applied to the GraphOptimizer's default
-    ``epoch_penalty_fn``. ``DPSolver`` itself uses the function directly;
-    this is included so payloads round-trip.
-    """
-    switch_penalty_weight: float = 0.1
-    """RESERVED. Not currently consumed by ``_solve`` — kept for paper
-    parity (model-switch penalty) so future cost-model changes can land
-    without renaming the field.
-    """
 
     # --- toggles -------------------------------------------------------
     disable_epoch_batch_cost: bool = False
@@ -106,9 +96,16 @@ class DPSolverConfig:
     # --- pruning -------------------------------------------------------
     enable_batch_shape_pruning: bool = True
     gpu_batch_slack: int = 1
+    # On by default: ``DPSolver._lower_bound_remaining`` is admissible (proof in its docstring),
+    # so pruning removes only branches that cannot beat the incumbent and the DP returns exactly
+    # the same cost and schedule as with the bound off (validated on the evaluated templates).
+    # The previous bound was not admissible (plans up to 18.6% above the
+    # optimum). Set HALO_DP_LOWER_BOUND_PRUNING=0 to disable. The Rust core does not use it.
     enable_lower_bound_pruning: bool = True
     enable_worker_symmetry: bool = True
-    lower_bound_cost_factor: float = 0.2
+    cache_multiplier_floor: float = 0.0
+    """Proven lower bound of ``cache_multiplier_fn`` (the SQL buffer-cache discount). Only the
+    lower bound reads it. 0.0 is always safe; GraphOptimizer passes 0.5."""
 
     # --- observability -------------------------------------------------
     debug_log: bool = True
@@ -125,9 +122,10 @@ class DPSolverConfig:
         "HALO_DP_GPU_COST_MAX_WEIGHT": "gpu_cost_max_weight",
         "HALO_DP_GPU_COST_SUM_WEIGHT": "gpu_cost_sum_weight",
         "HALO_DP_GPU_DEPTH_WEIGHT": "gpu_depth_cost_weight",
-        "HALO_DP_SWITCH_PENALTY_WEIGHT": "switch_penalty_weight",
         "HALO_DP_CPU_COST_MODE": "cpu_cost_mode",
         "HALO_DP_USE_RUST": "prefer_rust",
+        # Toggles the (admissible) lower-bound pruning; 0 = reference search without it.
+        "HALO_DP_LOWER_BOUND_PRUNING": "enable_lower_bound_pruning",
     }
 
     # --- factory helpers ----------------------------------------------
@@ -185,10 +183,9 @@ class DPSolverConfig:
             cpu_load_cost_weight=max(0.0, float(self.cpu_load_cost_weight)),
             cpu_load_early_weight=max(0.0, float(self.cpu_load_early_weight)),
             gpu_depth_cost_weight=max(0.0, float(self.gpu_depth_cost_weight)),
-            switch_penalty_weight=max(0.0, float(self.switch_penalty_weight)),
             window_size=max(1, int(self.window_size)),
             gpu_batch_slack=max(0, int(self.gpu_batch_slack)),
-            lower_bound_cost_factor=max(0.0, float(self.lower_bound_cost_factor)),
+            cache_multiplier_floor=max(0.0, float(self.cache_multiplier_floor)),
             debug_every=max(1, int(self.debug_every)),
             cpu_cost_mode=new_cpu_cost_mode,
         )

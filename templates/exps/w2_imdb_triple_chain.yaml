@@ -44,7 +44,8 @@ graph:
       params:
         keyword: "{{ search_keyword }}"
         limit: 40
-      latency_s: 3
+      latency_s: 13.88
+      coalesce: true
       inputs:
         - search_keyword
       outputs:

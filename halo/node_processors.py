@@ -219,3 +219,24 @@ def regex_param_extractor(
 
 
 register_processor("regex_param_extractor", regex_param_extractor)
+
+
+def all_match(context: Mapping[str, Any], config: Mapping[str, Any], node: Node) -> Dict[str, Any]:
+    """Conjunction of regex tests on context fields (e.g. "both critics approve").
+
+    ``config.conditions``: list of ``{input: <context key>, regex: <pattern>}``; the first output of
+    the node is ``config.on_true`` (default ``"YES"``) when every condition's field is present and
+    ``re.search`` finds the pattern in its text, else ``config.on_false`` (default ``"NO"``).
+    A loop's ``exit_when`` on that output (``equals: YES``) then reads "leave when all hold".
+    """
+    ok = True
+    for cond in config.get("conditions") or []:
+        value = context.get(cond.get("input"))
+        text = "" if value is None else (value if isinstance(value, str) else str(value))
+        if value is None or re.search(str(cond.get("regex", "")), text) is None:
+            ok = False
+            break
+    return {node.outputs[0] if node.outputs else "all_match": str(config.get("on_true", "YES")) if ok else str(config.get("on_false", "NO"))}
+
+
+register_processor("all_match", all_match)

@@ -2,11 +2,10 @@ from __future__ import annotations
 
 import abc
 import os
-from typing import Any, Callable, Dict, List, Mapping, MutableMapping, Sequence, Set
+from typing import Any, Dict, List, Mapping, MutableMapping, Sequence, Set
 
 from .. import metrics
 from ..db import (
-    DatabaseExecutor,
     DefaultDatabaseExecutor,
     make_peer_postgres_executor,
 )
@@ -44,9 +43,6 @@ class BaseGraphProcessor(abc.ABC):
         enable_result_cache: bool | None = None,
         enable_prepared_statements: bool | None = None,
         prepare_threshold: int | None = None,
-        enable_db_explain_analyze: bool | None = None,
-        db_explain_mode: str | None = None,
-        db_explain_sample_rate: float | None = None,
         http_concurrency: int | None = None,
         http_default_sleep_s: float | None = None,
         enable_tensor_parallel: bool = False,
@@ -73,9 +69,6 @@ class BaseGraphProcessor(abc.ABC):
             enable_result_cache=resolved_result_cache,
             enable_prepared_statements=resolved_prepare,
             prepare_threshold=prepare_threshold,
-            enable_db_explain_analyze=self._resolve_db_explain_flag(enable_db_explain_analyze),
-            db_explain_mode=self._resolve_db_explain_mode(db_explain_mode),
-            db_explain_sample_rate=self._resolve_db_explain_sample_rate(db_explain_sample_rate),
         )
         resolved_http_concurrency = max(1, int(http_concurrency or (db_concurrency or 1)))
         resolved_http_sleep = 0.0 if http_default_sleep_s is None else float(http_default_sleep_s)
@@ -107,28 +100,6 @@ class BaseGraphProcessor(abc.ABC):
         for executor in (self.db_node_executor, self.http_executor, self.processor_executor):
             executor.bind_plan(plan, self._batch_memo)
         self._batch_memo.reset()
-
-    def _resolve_db_explain_flag(self, override: bool | None) -> bool:
-        if override is not None:
-            return bool(override)
-        value = (os.getenv("HALO_DB_EXPLAIN_ANALYZE") or "").strip().lower()
-        return value not in ("", "0", "false", "no")
-
-    def _resolve_db_explain_mode(self, override: str | None) -> str:
-        if override:
-            return override
-        return (os.getenv("HALO_DB_EXPLAIN_MODE") or "wrap").strip()
-
-    def _resolve_db_explain_sample_rate(self, override: float | None) -> float:
-        if override is not None:
-            return float(override)
-        raw = (os.getenv("HALO_DB_EXPLAIN_SAMPLE_RATE") or "").strip()
-        if not raw:
-            return 1.0
-        try:
-            return float(raw)
-        except ValueError:
-            return 1.0
 
     @abc.abstractmethod
     def run(
@@ -211,32 +182,3 @@ class BaseGraphProcessor(abc.ABC):
         model_init_time = float(stats.get("model_init_time") or 0.0)
         if model_inits > 0 and model_init_time >= 0:
             metrics.record_model_init_time(model_init_time, count=model_inits)
-
-    def _record_node_metrics(
-        self,
-        node: Node,
-        *,
-        total_time: float,
-        stats: Mapping[str, Any] | None,
-        count: int,
-    ) -> None:
-        if count <= 0:
-            return
-        stats_map = stats or {}
-        prepare_time = float(stats_map.get("model_init_time") or 0.0)
-        execute_time = (
-            float(stats_map.get("db_time") or 0.0)
-            + float(stats_map.get("api_time") or stats_map.get("http_time") or 0.0)
-            + float(stats_map.get("llm_time") or 0.0)
-        )
-        if execute_time <= 0:
-            execute_time = max(0.0, total_time)
-        metrics.record_node_metrics(
-            node.id,
-            total_time=total_time,
-            prepare_time=prepare_time,
-            execute_time=execute_time,
-            count=count,
-            engine=node.engine,
-            model=node.model,
-        )

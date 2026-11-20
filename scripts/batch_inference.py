@@ -59,8 +59,8 @@ def main() -> None:
         "--scheduler",
         type=str,
         default="dp",
-        choices=["dp", "rr_topo", "random_topo", "greedy", "minswitch", "milp", "auto"],
-        help="Optimizer scheduler mode (default: dp)",
+        choices=["dp", "rr_topo", "random_topo", "greedy", "milp", "auto"],
+        help="Optimizer scheduler mode (default: dp; auto is the same as dp)",
     )
     parser.add_argument(
         "--plan-mode",
@@ -73,6 +73,10 @@ def main() -> None:
     parser.add_argument("--cpu-workers", type=int, default=1, help="CPU workers for DB nodes")
     parser.add_argument("-n", "--num-queries", type=int, default=64, help="Batch size to run")
     parser.add_argument("--input-file", type=str, default=None, help="Optional file: one query per line")
+    parser.add_argument("--max-batch-size", type=int, default=256,
+                        help="Micro-batch: instances of an operator dispatched at a time (the paper's runs: 256)")
+    parser.add_argument("--db-concurrency", type=int, default=64,
+                        help="Concurrent SQL statements of the DB worker (the paper's runs: 64)")
     args = parser.parse_args()
 
     graph = GraphTemplateParser(args.template).parse()
@@ -93,7 +97,13 @@ def main() -> None:
     for task in plan.tasks:
         print(f"  node={task.node_id!r} worker={task.worker_id!r} epoch={getattr(task, 'epoch', None)}")
 
-    processor = MultiProcessGraphProcessor(persistent_workers=True)
+    processor = MultiProcessGraphProcessor(
+        persistent_workers=True,
+        max_batch_size=args.max_batch_size,
+        db_pool_size=max(1, args.db_concurrency),
+        executor_kwargs={"db_concurrency": args.db_concurrency},
+    )
+    processor.steal_cost_model = optimizer  # planner estimates for work stealing (HALO_TAIL_STEAL=1)
     try:
         t2 = time.perf_counter()
         results = processor.run_batch(plan, graph, contexts)

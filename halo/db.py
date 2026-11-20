@@ -172,6 +172,10 @@ class PostgresDatabaseExecutor(_BaseDatabaseExecutor):
         self.dsn = dsn or os.getenv("HALO_PG_DSN")
         self.autocommit = autocommit
         self.connect_kwargs = connect_kwargs.copy() if connect_kwargs else {}
+        if not self.connect_kwargs.get("password"):
+            # An empty password means none was given: libpq then uses PGPASSWORD or ~/.pgpass,
+            # as the baselines' DB worker does.
+            self.connect_kwargs.pop("password", None)
         env_threshold = os.getenv("HALO_PG_PREPARE_THRESHOLD")
         if env_threshold is not None:
             try:
@@ -683,17 +687,20 @@ def _maybe_coerce(value: str) -> Any:
 def make_peer_postgres_executor(
     *,
     dbname: str,
-    user: str,
-    host: str,
-port: int,
+    user: str | None,
+    host: str | None,
+    port: int,
+    password: str | None = None,
     pool_size: int | None = None,
 ) -> PostgresDatabaseExecutor:
-    connect_kwargs = {
+    connect_kwargs: Dict[str, Any] = {
         "dbname": dbname,
         "user": user,
         "host": host,
         "port": port,
     }
+    if password:  # empty or None: libpq falls back to PGPASSWORD / ~/.pgpass
+        connect_kwargs["password"] = password
     effective_pool = max(1, pool_size) if pool_size is not None else None
     kwargs: Dict[str, Any] = {"connect_kwargs": connect_kwargs}
     if effective_pool is not None:
