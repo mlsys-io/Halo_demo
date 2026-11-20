@@ -102,33 +102,35 @@ graph:
       model: openai/gpt-oss-20b
       db_queries:
         - name: imdb_entry_person_by_name
-          sql: >
-            SELECT
-              n.nconst,
-              n.primary_name,
-              n.primary_profession,
-              n.known_for_titles
-            FROM name_basics AS n
-            WHERE
-              n.primary_name ILIKE '%%' || :keyword || '%%'
-            ORDER BY n.primary_name
-            LIMIT 25;
+          sql: "\n\
+            \            SELECT\n\
+            \              n.nconst,\n\
+            \              n.primary_name,\n\
+            \              n.primary_profession,\n\
+            \              n.known_for_titles\n\
+            \            FROM name_basics AS n\n\
+            \            WHERE\n\
+            \              n.primary_name ILIKE '%%' || :keyword || '%%'\n\
+            \            ORDER BY n.primary_name\n\
+            \            LIMIT 25;\n\
+            \        "
           parameters:
             keyword: "{{ search_keyword }}"
           param_types:
             keyword: text
         - name: imdb_entry_person_by_profession
-          sql: >
-            SELECT
-              n.nconst,
-              n.primary_name,
-              n.primary_profession,
-              n.known_for_titles
-            FROM name_basics AS n
-            WHERE
-              n.primary_profession ILIKE '%%' || :keyword || '%%'
-            ORDER BY n.nconst
-            LIMIT 20;
+          sql: "\n\
+            \            SELECT\n\
+            \              n.nconst,\n\
+            \              n.primary_name,\n\
+            \              n.primary_profession,\n\
+            \              n.known_for_titles\n\
+            \            FROM name_basics AS n\n\
+            \            WHERE\n\
+            \              n.primary_profession ILIKE '%%' || :keyword || '%%'\n\
+            \            ORDER BY n.nconst\n\
+            \            LIMIT 20;\n\
+            \        "
           parameters:
             keyword: "{{ search_keyword }}"
           param_types:
@@ -155,34 +157,36 @@ graph:
       model: Qwen/Qwen3-32B
       db_queries:
         - name: imdb_entry_akas_by_title
-          sql: >
-            SELECT
-              a.title_id,
-              a.title,
-              a.region,
-              a.language,
-              a.is_original_title
-            FROM title_akas AS a
-            WHERE
-              a.title ILIKE '%%' || :keyword || '%%'
-            ORDER BY a.is_original_title DESC, a.ordering
-            LIMIT 25;
+          sql: "\n\
+            \            SELECT\n\
+            \              a.title_id,\n\
+            \              a.title,\n\
+            \              a.region,\n\
+            \              a.language,\n\
+            \              a.is_original_title\n\
+            \            FROM title_akas AS a\n\
+            \            WHERE\n\
+            \              a.title ILIKE '%%' || :keyword || '%%'\n\
+            \            ORDER BY a.is_original_title DESC, a.ordering\n\
+            \            LIMIT 25;\n\
+            \        "
           parameters:
             keyword: "{{ search_keyword }}"
           param_types:
             keyword: text
         - name: imdb_entry_akas_by_region
-          sql: >
-            SELECT
-              a.title_id,
-              a.title,
-              a.region,
-              a.language
-            FROM title_akas AS a
-            WHERE
-              a.region ILIKE '%%' || :keyword || '%%'
-            ORDER BY a.ordering
-            LIMIT 20;
+          sql: "\n\
+            \            SELECT\n\
+            \              a.title_id,\n\
+            \              a.title,\n\
+            \              a.region,\n\
+            \              a.language\n\
+            \            FROM title_akas AS a\n\
+            \            WHERE\n\
+            \              a.region ILIKE '%%' || :keyword || '%%'\n\
+            \            ORDER BY a.ordering\n\
+            \            LIMIT 20;\n\
+            \        "
           parameters:
             keyword: "{{ search_keyword }}"
           param_types:
@@ -210,19 +214,20 @@ graph:
       model: openai/gpt-oss-20b
       db_queries:
         - name: imdb_hub_movie_person_stats
-          sql: >
-            SELECT
-              COUNT(*) AS movie_count,
-              AVG(r.average_rating) AS avg_rating
-            FROM title_basics AS b
-            LEFT JOIN title_ratings AS r
-              ON r.tconst = b.tconst
-            WHERE
-              b.title_type IN ('movie','tvMovie','tvSeries')
-              AND (
-                b.primary_title ILIKE '%%' || :keyword || '%%'
-                OR b.original_title ILIKE '%%' || :keyword || '%%'
-              );
+          sql: "\n\
+            \            SELECT\n\
+            \              COUNT(*) AS movie_count,\n\
+            \              AVG(r.average_rating) AS avg_rating\n\
+            \            FROM title_basics AS b\n\
+            \            LEFT JOIN title_ratings AS r\n\
+            \              ON r.tconst = b.tconst\n\
+            \            WHERE\n\
+            \              b.title_type IN ('movie','tvMovie','tvSeries')\n\
+            \              AND (\n\
+            \                b.primary_title ILIKE '%%' || :keyword || '%%'\n\
+            \                OR b.original_title ILIKE '%%' || :keyword || '%%'\n\
+            \              );\n\
+            \        "
           parameters:
             keyword: "{{ search_keyword }}"
           param_types:
@@ -250,21 +255,22 @@ graph:
       model: Qwen/Qwen3-14B
       db_queries:
         - name: imdb_hub_genre_stats_filtered
-          sql: >
-            SELECT
-              g AS genre,
-              COUNT(*) AS cnt
-            FROM (
-              SELECT
-                regexp_split_to_table(b.genres, ',') AS g
-              FROM title_basics AS b
-              WHERE
-                b.genres IS NOT NULL
-                AND b.genres ILIKE '%%' || :keyword || '%%'
-            ) AS x
-            GROUP BY g
-            ORDER BY cnt DESC
-            LIMIT 10;
+          sql: "\n\
+            \            SELECT\n\
+            \              g AS genre,\n\
+            \              COUNT(*) AS cnt\n\
+            \            FROM (\n\
+            \              SELECT\n\
+            \                regexp_split_to_table(b.genres, ',') AS g\n\
+            \              FROM title_basics AS b\n\
+            \              WHERE\n\
+            \                b.genres IS NOT NULL\n\
+            \                AND b.genres ILIKE '%%' || :keyword || '%%'\n\
+            \            ) AS x\n\
+            \            GROUP BY g\n\
+            \            ORDER BY cnt DESC\n\
+            \            LIMIT 10;\n\
+            \        "
           parameters:
             keyword: "{{ search_keyword }}"
           param_types:
@@ -282,8 +288,8 @@ graph:
       inputs:
         - user_query
         - search_keyword
-        - hub_movie_person_notes
         - entry_akas_notes
+        - hub_movie_person_notes
       outputs:
         - hub_full_context
 
@@ -313,24 +319,25 @@ graph:
       model: openai/gpt-oss-20b
       db_queries:
         - name: imdb_final_sample_titles
-          sql: >
-            SELECT
-              b.tconst,
-              b.primary_title,
-              b.start_year,
-              r.average_rating,
-              r.num_votes
-            FROM title_basics AS b
-            LEFT JOIN title_ratings AS r
-              ON r.tconst = b.tconst
-            WHERE
-              b.title_type IN ('movie','tvMovie','tvSeries')
-              AND (
-                b.primary_title ILIKE '%%' || :keyword || '%%'
-                OR b.original_title ILIKE '%%' || :keyword || '%%'
-              )
-            ORDER BY COALESCE(r.num_votes, 0) DESC
-            LIMIT 20;
+          sql: "\n\
+            \            SELECT\n\
+            \              b.tconst,\n\
+            \              b.primary_title,\n\
+            \              b.start_year,\n\
+            \              r.average_rating,\n\
+            \              r.num_votes\n\
+            \            FROM title_basics AS b\n\
+            \            LEFT JOIN title_ratings AS r\n\
+            \              ON r.tconst = b.tconst\n\
+            \            WHERE\n\
+            \              b.title_type IN ('movie','tvMovie','tvSeries')\n\
+            \              AND (\n\
+            \                b.primary_title ILIKE '%%' || :keyword || '%%'\n\
+            \                OR b.original_title ILIKE '%%' || :keyword || '%%'\n\
+            \              )\n\
+            \            ORDER BY COALESCE(r.num_votes, 0) DESC\n\
+            \            LIMIT 20;\n\
+            \        "
           parameters:
             keyword: "{{ search_keyword }}"
           param_types:

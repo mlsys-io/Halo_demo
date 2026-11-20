@@ -58,28 +58,29 @@ graph:
       model: Qwen/Qwen3-32B
       db_queries:
         - name: imdb_movie_overview_main
-          sql: >
-            SELECT
-              b.tconst,
-              b.primary_title,
-              b.original_title,
-              b.start_year,
-              b.genres,
-              r.average_rating,
-              r.num_votes
-            FROM title_basics AS b
-            LEFT JOIN title_ratings AS r
-              ON r.tconst = b.tconst
-            WHERE
-              b.title_type IN ('movie','tvMovie','tvSeries')
-              AND (
-                b.primary_title     ILIKE '%%' || :keyword || '%%'
-                OR b.original_title ILIKE '%%' || :keyword || '%%'
-              )
-            ORDER BY COALESCE(r.num_votes,0)     DESC,
-                     COALESCE(r.average_rating,0) DESC,
-                     b.start_year DESC NULLS LAST
-            LIMIT 40;
+          sql: "\n\
+            \            SELECT\n\
+            \              b.tconst,\n\
+            \              b.primary_title,\n\
+            \              b.original_title,\n\
+            \              b.start_year,\n\
+            \              b.genres,\n\
+            \              r.average_rating,\n\
+            \              r.num_votes\n\
+            \            FROM title_basics AS b\n\
+            \            LEFT JOIN title_ratings AS r\n\
+            \              ON r.tconst = b.tconst\n\
+            \            WHERE\n\
+            \              b.title_type IN ('movie','tvMovie','tvSeries')\n\
+            \              AND (\n\
+            \                b.primary_title     ILIKE '%%' || :keyword || '%%'\n\
+            \                OR b.original_title ILIKE '%%' || :keyword || '%%'\n\
+            \              )\n\
+            \            ORDER BY COALESCE(r.num_votes,0)     DESC,\n\
+            \                     COALESCE(r.average_rating,0) DESC,\n\
+            \                     b.start_year DESC NULLS LAST\n\
+            \            LIMIT 40;\n\
+            \        "
           parameters:
             keyword: "{{ search_keyword }}"
           param_types:
@@ -166,24 +167,25 @@ graph:
       model: Qwen/Qwen3-14B
       db_queries:
         - name: imdb_crew_by_title_keyword
-          sql: >
-            SELECT
-              b.tconst,
-              b.primary_title,
-              b.start_year,
-              c.directors,
-              c.writers
-            FROM title_basics AS b
-            JOIN title_crew AS c
-              ON c.tconst = b.tconst
-            WHERE
-              b.title_type IN ('movie','tvMovie','tvSeries')
-              AND (
-                b.primary_title     ILIKE '%%' || :keyword || '%%'
-                OR b.original_title ILIKE '%%' || :keyword || '%%'
-              )
-            ORDER BY b.start_year DESC NULLS LAST
-            LIMIT 40;
+          sql: "\n\
+            \            SELECT\n\
+            \              b.tconst,\n\
+            \              b.primary_title,\n\
+            \              b.start_year,\n\
+            \              c.directors,\n\
+            \              c.writers\n\
+            \            FROM title_basics AS b\n\
+            \            JOIN title_crew AS c\n\
+            \              ON c.tconst = b.tconst\n\
+            \            WHERE\n\
+            \              b.title_type IN ('movie','tvMovie','tvSeries')\n\
+            \              AND (\n\
+            \                b.primary_title     ILIKE '%%' || :keyword || '%%'\n\
+            \                OR b.original_title ILIKE '%%' || :keyword || '%%'\n\
+            \              )\n\
+            \            ORDER BY b.start_year DESC NULLS LAST\n\
+            \            LIMIT 40;\n\
+            \        "
           parameters:
             keyword: "{{ search_keyword }}"
           param_types:

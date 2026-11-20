@@ -56,24 +56,26 @@ graph:
       model: openai/gpt-oss-20b
       db_queries:
         - name: fw_global_wikitext_fulltext
-          sql: >
-            SELECT page_id, title, url, wikitext
-            FROM pages
-            WHERE in_language = 'en'
-              AND to_tsvector('english', coalesce(wikitext, ''))
-                  @@ plainto_tsquery('english', :keyword)
-            ORDER BY date_modified DESC
-            LIMIT 40;
+          sql: "\n\
+            \            SELECT page_id, title, url, wikitext\n\
+            \            FROM pages\n\
+            \            WHERE in_language = 'en'\n\
+            \              AND to_tsvector('english', coalesce(wikitext, ''))\n\
+            \                  @@ plainto_tsquery('english', :keyword)\n\
+            \            ORDER BY date_modified DESC\n\
+            \            LIMIT 40;\n\
+            \        "
           parameters:
             keyword: "{{ user_query }}"
         - name: fw_global_title_keyword
-          sql: >
-            SELECT page_id, title, url, wikitext
-            FROM pages
-            WHERE in_language = 'en'
-              AND title ILIKE '%%' || :keyword || '%%'
-            ORDER BY date_modified DESC
-            LIMIT 25;
+          sql: "\n\
+            \            SELECT page_id, title, url, wikitext\n\
+            \            FROM pages\n\
+            \            WHERE in_language = 'en'\n\
+            \              AND title ILIKE '%%' || :keyword || '%%'\n\
+            \            ORDER BY date_modified DESC\n\
+            \            LIMIT 25;\n\
+            \        "
           parameters:
             keyword: "{{ user_query }}"
       system_prompt: |
@@ -100,14 +102,15 @@ graph:
       model: openai/gpt-oss-20b
       db_queries:
         - name: fw_timeline_from_keyword
-          sql: >
-            SELECT page_id, title, url, wikitext, date_modified
-            FROM pages
-            WHERE in_language = 'en'
-              AND to_tsvector('english', coalesce(wikitext, ''))
-                  @@ plainto_tsquery('english', :keyword)
-            ORDER BY date_modified ASC
-            LIMIT 40;
+          sql: "\n\
+            \            SELECT page_id, title, url, wikitext, date_modified\n\
+            \            FROM pages\n\
+            \            WHERE in_language = 'en'\n\
+            \              AND to_tsvector('english', coalesce(wikitext, ''))\n\
+            \                  @@ plainto_tsquery('english', :keyword)\n\
+            \            ORDER BY date_modified ASC\n\
+            \            LIMIT 40;\n\
+            \        "
           parameters:
             keyword: "{{ user_query }}"
       system_prompt: |
@@ -249,14 +252,15 @@ graph:
       model: Qwen/Qwen3-14B
       db_queries:
         - name: fw_supporting_snippets_global
-          sql: >
-            SELECT page_id, title, url, wikitext
-            FROM pages
-            WHERE in_language = 'en'
-              AND to_tsvector('english', coalesce(wikitext, ''))
-                  @@ plainto_tsquery('english', :keyword)
-            ORDER BY date_modified DESC
-            LIMIT 20;
+          sql: "\n\
+            \            SELECT page_id, title, url, wikitext\n\
+            \            FROM pages\n\
+            \            WHERE in_language = 'en'\n\
+            \              AND to_tsvector('english', coalesce(wikitext, ''))\n\
+            \                  @@ plainto_tsquery('english', :keyword)\n\
+            \            ORDER BY date_modified DESC\n\
+            \            LIMIT 20;\n\
+            \        "
           parameters:
             keyword: "{{ user_query }}"
       system_prompt: |

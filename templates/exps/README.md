@@ -176,6 +176,9 @@ HALO_GPU_AUTO=1` (see the top-level README).
 - E3's category lookup passes the topic as `topic`, the mock API's parameter name.
 - Graph names and descriptions identify the workload; stale comments are gone; W6's
   query names drop the `_light_v3` suffix.
-- Prompts describe the inputs they receive, including each API payload.
+- Prompts describe the inputs they receive, including each API payload. SQL statements
+  are byte-for-byte the evaluated ones, whitespace included (prompts echo the statement
+  text in each SQL result), and W1's `hub_full_context_qwen14b` lists its inputs in the
+  evaluated order.
 - W2 keeps a direct edge from `keyword_planner` to `final_answer_qwen14b`, which
   Fig. 5 does not draw.

@@ -40,13 +40,14 @@ graph:
       model: openai/gpt-oss-20b
       db_queries:
         - name: fw_global_pass_a0_main
-          sql: >
-            SELECT page_id, title, url, wikitext
-            FROM pages
-            WHERE in_language = 'en'
-              AND to_tsvector('english', coalesce(wikitext,''))
-                  @@ plainto_tsquery('english', :keyword)
-            LIMIT 30;
+          sql: "\n\
+            \            SELECT page_id, title, url, wikitext\n\
+            \            FROM pages\n\
+            \            WHERE in_language = 'en'\n\
+            \              AND to_tsvector('english', coalesce(wikitext,''))\n\
+            \                  @@ plainto_tsquery('english', :keyword)\n\
+            \            LIMIT 30;\n\
+            \        "
           parameters:
             keyword: "{{ user_query }}"
           param_types:
@@ -142,13 +143,14 @@ graph:
       model: Qwen/Qwen3-14B
       db_queries:
         - name: fw_language_bridge_c1_main
-          sql: >
-            SELECT page_id, title, url, wikitext, in_language
-            FROM pages
-            WHERE in_language <> 'en'
-              AND to_tsvector('simple', coalesce(wikitext,''))
-                  @@ plainto_tsquery('simple', :keyword)
-            LIMIT 40;
+          sql: "\n\
+            \            SELECT page_id, title, url, wikitext, in_language\n\
+            \            FROM pages\n\
+            \            WHERE in_language <> 'en'\n\
+            \              AND to_tsvector('simple', coalesce(wikitext,''))\n\
+            \                  @@ plainto_tsquery('simple', :keyword)\n\
+            \            LIMIT 40;\n\
+            \        "
           parameters:
             keyword: "{{ user_query }}"
           param_types:

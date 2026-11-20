@@ -39,14 +39,11 @@ graph:
       model: Qwen/Qwen3-32B
       db_queries:
         - name: fw_page_text
-          sql: >
-            SELECT page_id, title, url, left(wikitext, 2000) AS page_text
-            FROM pages
-            WHERE in_language = 'en'
-              AND to_tsvector('english', coalesce(wikitext, ''))
-                  @@ plainto_tsquery('english', :title)
-              AND title = :title
-            LIMIT 1;
+          sql: "SELECT page_id, title, url, left(wikitext, 2000) AS page_text FROM pages WHERE in_language = 'en'\n\
+            \  AND to_tsvector('english', coalesce(wikitext, ''))\n\
+            \      @@ plainto_tsquery('english', :title)\n\
+            \  AND title = :title\n\
+            LIMIT 1;"
           parameters:
             title: "{{ user_query }}"
       system_prompt: |
@@ -101,14 +98,10 @@ graph:
       model: Qwen/Qwen3-32B
       db_queries:
         - name: fw_factcheck_snippets
-          sql: >
-            SELECT page_id, title, url, left(wikitext, 600) AS excerpt
-            FROM pages
-            WHERE in_language = 'en'
-              AND to_tsvector('english', coalesce(wikitext, ''))
-                  @@ plainto_tsquery('english', :keyword)
-            ORDER BY date_modified DESC
-            LIMIT 10;
+          sql: "SELECT page_id, title, url, left(wikitext, 600) AS excerpt FROM pages WHERE in_language = 'en'\n\
+            \  AND to_tsvector('english', coalesce(wikitext, ''))\n\
+            \      @@ plainto_tsquery('english', :keyword)\n\
+            ORDER BY date_modified DESC LIMIT 10;"
           parameters:
             keyword: "{{ focus }}"
           required_inputs:

@@ -123,33 +123,35 @@ graph:
       model: Qwen/Qwen3-14B
       db_queries:
         - name: tpch_q1_pricing_summary
-          sql: >
-            SELECT
-              l_returnflag, l_linestatus,
-              SUM(l_quantity) AS sum_qty,
-              SUM(l_extendedprice) AS sum_base_price,
-              SUM(l_extendedprice * (1 - l_discount)) AS sum_disc_price,
-              SUM(l_extendedprice * (1 - l_discount) * (1 + l_tax)) AS sum_charge,
-              AVG(l_quantity) AS avg_qty,
-              AVG(l_extendedprice) AS avg_price,
-              AVG(l_discount) AS avg_disc,
-              COUNT(*) AS count_order
-            FROM lineitem
-            WHERE l_shipdate <= (COALESCE(NULLIF(:date::text, 'sample')::date, DATE '1995-03-15') - INTERVAL '90 day')
-            GROUP BY l_returnflag, l_linestatus
-            ORDER BY l_returnflag, l_linestatus;
+          sql: "\n\
+            \            SELECT\n\
+            \              l_returnflag, l_linestatus,\n\
+            \              SUM(l_quantity) AS sum_qty,\n\
+            \              SUM(l_extendedprice) AS sum_base_price,\n\
+            \              SUM(l_extendedprice * (1 - l_discount)) AS sum_disc_price,\n\
+            \              SUM(l_extendedprice * (1 - l_discount) * (1 + l_tax)) AS sum_charge,\n\
+            \              AVG(l_quantity) AS avg_qty,\n\
+            \              AVG(l_extendedprice) AS avg_price,\n\
+            \              AVG(l_discount) AS avg_disc,\n\
+            \              COUNT(*) AS count_order\n\
+            \            FROM lineitem\n\
+            \            WHERE l_shipdate <= (COALESCE(NULLIF(:date::text, 'sample')::date, DATE '1995-03-15') - INTERVAL '90 day')\n\
+            \            GROUP BY l_returnflag, l_linestatus\n\
+            \            ORDER BY l_returnflag, l_linestatus;\n\
+            \        "
           parameters:
             date: "{{ tpch_params.date }}"
           param_types:
             date: date
         - name: tpch_q6_revenue_change
-          sql: >
-            SELECT SUM(l_extendedprice * l_discount) AS revenue
-            FROM lineitem
-            WHERE l_shipdate >= make_date(:year::int, 1, 1)
-              AND l_shipdate <  make_date(:year::int, 1, 1) + INTERVAL '1 year'
-              AND l_discount BETWEEN :discount_lo::numeric AND :discount_hi::numeric
-              AND l_quantity < :qty::numeric;
+          sql: "\n\
+            \            SELECT SUM(l_extendedprice * l_discount) AS revenue\n\
+            \            FROM lineitem\n\
+            \            WHERE l_shipdate >= make_date(:year::int, 1, 1)\n\
+            \              AND l_shipdate <  make_date(:year::int, 1, 1) + INTERVAL '1 year'\n\
+            \              AND l_discount BETWEEN :discount_lo::numeric AND :discount_hi::numeric\n\
+            \              AND l_quantity < :qty::numeric;\n\
+            \        "
           parameters:
             year: "{{ tpch_params.year }}"
             discount_lo: "{{ tpch_params.discount_lo }}"
@@ -175,21 +177,22 @@ graph:
       model: openai/gpt-oss-20b
       db_queries:
         - name: tpch_q3_shipping_priority
-          sql: >
-            SELECT
-              l.l_orderkey,
-              SUM(l.l_extendedprice * (1 - l.l_discount)) AS revenue,
-              o.o_orderdate,
-              o.o_shippriority
-            FROM customer c
-            JOIN orders o ON o.o_custkey = c.c_custkey
-            JOIN lineitem l ON l.l_orderkey = o.o_orderkey
-            WHERE c.c_mktsegment = :segment
-              AND o.o_orderdate < COALESCE(NULLIF(:date::text, 'sample')::date, DATE '1995-03-15')
-              AND l.l_shipdate > COALESCE(NULLIF(:date::text, 'sample')::date, DATE '1995-03-15')
-            GROUP BY l.l_orderkey, o.o_orderdate, o.o_shippriority
-            ORDER BY revenue DESC, o.o_orderdate
-            LIMIT 20;
+          sql: "\n\
+            \            SELECT\n\
+            \              l.l_orderkey,\n\
+            \              SUM(l.l_extendedprice * (1 - l.l_discount)) AS revenue,\n\
+            \              o.o_orderdate,\n\
+            \              o.o_shippriority\n\
+            \            FROM customer c\n\
+            \            JOIN orders o ON o.o_custkey = c.c_custkey\n\
+            \            JOIN lineitem l ON l.l_orderkey = o.o_orderkey\n\
+            \            WHERE c.c_mktsegment = :segment\n\
+            \              AND o.o_orderdate < COALESCE(NULLIF(:date::text, 'sample')::date, DATE '1995-03-15')\n\
+            \              AND l.l_shipdate > COALESCE(NULLIF(:date::text, 'sample')::date, DATE '1995-03-15')\n\
+            \            GROUP BY l.l_orderkey, o.o_orderdate, o.o_shippriority\n\
+            \            ORDER BY revenue DESC, o.o_orderdate\n\
+            \            LIMIT 20;\n\
+            \        "
           parameters:
             segment: "{{ tpch_params.segment }}"
             date: "{{ tpch_params.date }}"
@@ -197,21 +200,22 @@ graph:
             segment: text
             date: date
         - name: tpch_q5_local_supplier_volume
-          sql: >
-            SELECT n.n_name AS nation,
-                   SUM(l.l_extendedprice * (1 - l.l_discount)) AS revenue
-            FROM customer c
-            JOIN orders o ON o.o_custkey = c.c_custkey
-            JOIN lineitem l ON l.l_orderkey = o.o_orderkey
-            JOIN supplier s ON s.s_suppkey = l.l_suppkey
-            JOIN nation n ON n.n_nationkey = s.s_nationkey
-            JOIN region r ON r.r_regionkey = n.n_regionkey
-            WHERE r.r_name = :region
-              AND o.o_orderdate >= make_date(:year::int, 1, 1)
-              AND o.o_orderdate <  make_date(:year::int, 1, 1) + INTERVAL '1 year'
-            GROUP BY n.n_name
-            ORDER BY revenue DESC
-            LIMIT 25;
+          sql: "\n\
+            \            SELECT n.n_name AS nation,\n\
+            \                   SUM(l.l_extendedprice * (1 - l.l_discount)) AS revenue\n\
+            \            FROM customer c\n\
+            \            JOIN orders o ON o.o_custkey = c.c_custkey\n\
+            \            JOIN lineitem l ON l.l_orderkey = o.o_orderkey\n\
+            \            JOIN supplier s ON s.s_suppkey = l.l_suppkey\n\
+            \            JOIN nation n ON n.n_nationkey = s.s_nationkey\n\
+            \            JOIN region r ON r.r_regionkey = n.n_regionkey\n\
+            \            WHERE r.r_name = :region\n\
+            \              AND o.o_orderdate >= make_date(:year::int, 1, 1)\n\
+            \              AND o.o_orderdate <  make_date(:year::int, 1, 1) + INTERVAL '1 year'\n\
+            \            GROUP BY n.n_name\n\
+            \            ORDER BY revenue DESC\n\
+            \            LIMIT 25;\n\
+            \        "
           parameters:
             region: "{{ tpch_params.region }}"
             year: "{{ tpch_params.year }}"
@@ -233,27 +237,28 @@ graph:
       model: Qwen/Qwen3-32B
       db_queries:
         - name: tpch_q2_min_cost_supplier
-          sql: >
-            SELECT s.s_acctbal, s.s_name, n.n_name AS nation,
-                   p.p_partkey, p.p_mfgr, ps.ps_supplycost
-            FROM part p
-            JOIN partsupp ps ON ps.ps_partkey = p.p_partkey
-            JOIN supplier s ON s.s_suppkey = ps.ps_suppkey
-            JOIN nation n ON n.n_nationkey = s.s_nationkey
-            JOIN region r ON r.r_regionkey = n.n_regionkey
-            WHERE r.r_name = :region
-              AND p.p_size = :size::int
-              AND p.p_type ILIKE '%' || :type || '%'
-              AND ps.ps_supplycost = (
-                SELECT MIN(ps2.ps_supplycost)
-                FROM partsupp ps2
-                JOIN supplier s2 ON s2.s_suppkey = ps2.ps_suppkey
-                JOIN nation n2 ON n2.n_nationkey = s2.s_nationkey
-                JOIN region r2 ON r2.r_regionkey = n2.n_regionkey
-                WHERE r2.r_name = :region AND ps2.ps_partkey = p.p_partkey
-              )
-            ORDER BY s.s_acctbal DESC, n.n_name, s.s_name
-            LIMIT 20;
+          sql: "\n\
+            \            SELECT s.s_acctbal, s.s_name, n.n_name AS nation,\n\
+            \                   p.p_partkey, p.p_mfgr, ps.ps_supplycost\n\
+            \            FROM part p\n\
+            \            JOIN partsupp ps ON ps.ps_partkey = p.p_partkey\n\
+            \            JOIN supplier s ON s.s_suppkey = ps.ps_suppkey\n\
+            \            JOIN nation n ON n.n_nationkey = s.s_nationkey\n\
+            \            JOIN region r ON r.r_regionkey = n.n_regionkey\n\
+            \            WHERE r.r_name = :region\n\
+            \              AND p.p_size = :size::int\n\
+            \              AND p.p_type ILIKE '%' || :type || '%'\n\
+            \              AND ps.ps_supplycost = (\n\
+            \                SELECT MIN(ps2.ps_supplycost)\n\
+            \                FROM partsupp ps2\n\
+            \                JOIN supplier s2 ON s2.s_suppkey = ps2.ps_suppkey\n\
+            \                JOIN nation n2 ON n2.n_nationkey = s2.s_nationkey\n\
+            \                JOIN region r2 ON r2.r_regionkey = n2.n_regionkey\n\
+            \                WHERE r2.r_name = :region AND ps2.ps_partkey = p.p_partkey\n\
+            \              )\n\
+            \            ORDER BY s.s_acctbal DESC, n.n_name, s.s_name\n\
+            \            LIMIT 20;\n\
+            \        "
           parameters:
             region: "{{ tpch_params.region }}"
             size: "{{ tpch_params.size }}"
@@ -263,20 +268,21 @@ graph:
             size: int
             type: text
         - name: tpch_q9_profit
-          sql: >
-            SELECT n.n_name AS nation,
-                   EXTRACT(YEAR FROM o.o_orderdate)::int AS year,
-                   SUM(l.l_extendedprice * (1 - l.l_discount) - ps.ps_supplycost * l.l_quantity) AS profit
-            FROM part p
-            JOIN lineitem l ON l.l_partkey = p.p_partkey
-            JOIN orders o ON o.o_orderkey = l.l_orderkey
-            JOIN partsupp ps ON ps.ps_partkey = l.l_partkey AND ps.ps_suppkey = l.l_suppkey
-            JOIN supplier s ON s.s_suppkey = l.l_suppkey
-            JOIN nation n ON n.n_nationkey = s.s_nationkey
-            WHERE p.p_brand = :brand
-            GROUP BY n.n_name, year
-            ORDER BY nation, year
-            LIMIT 60;
+          sql: "\n\
+            \            SELECT n.n_name AS nation,\n\
+            \                   EXTRACT(YEAR FROM o.o_orderdate)::int AS year,\n\
+            \                   SUM(l.l_extendedprice * (1 - l.l_discount) - ps.ps_supplycost * l.l_quantity) AS profit\n\
+            \            FROM part p\n\
+            \            JOIN lineitem l ON l.l_partkey = p.p_partkey\n\
+            \            JOIN orders o ON o.o_orderkey = l.l_orderkey\n\
+            \            JOIN partsupp ps ON ps.ps_partkey = l.l_partkey AND ps.ps_suppkey = l.l_suppkey\n\
+            \            JOIN supplier s ON s.s_suppkey = l.l_suppkey\n\
+            \            JOIN nation n ON n.n_nationkey = s.s_nationkey\n\
+            \            WHERE p.p_brand = :brand\n\
+            \            GROUP BY n.n_name, year\n\
+            \            ORDER BY nation, year\n\
+            \            LIMIT 60;\n\
+            \        "
           parameters:
             brand: "{{ tpch_params.brand }}"
           param_types:
@@ -338,20 +344,21 @@ graph:
       model: openai/gpt-oss-20b
       db_queries:
         - name: tpch_q15_top_supplier
-          sql: >
-            WITH revenue0 AS (
-              SELECT l.l_suppkey AS supplier_no,
-                     SUM(l.l_extendedprice * (1 - l.l_discount)) AS total_revenue
-              FROM lineitem l
-              WHERE l.l_shipdate >= make_date(:year::int, 1, 1)
-                AND l.l_shipdate <  make_date(:year::int, 4, 1)
-              GROUP BY l.l_suppkey
-            )
-            SELECT s.s_suppkey, s.s_name, r.total_revenue
-            FROM supplier s
-            JOIN revenue0 r ON r.supplier_no = s.s_suppkey
-            WHERE r.total_revenue = (SELECT MAX(total_revenue) FROM revenue0)
-            ORDER BY s.s_suppkey;
+          sql: "\n\
+            \            WITH revenue0 AS (\n\
+            \              SELECT l.l_suppkey AS supplier_no,\n\
+            \                     SUM(l.l_extendedprice * (1 - l.l_discount)) AS total_revenue\n\
+            \              FROM lineitem l\n\
+            \              WHERE l.l_shipdate >= make_date(:year::int, 1, 1)\n\
+            \                AND l.l_shipdate <  make_date(:year::int, 4, 1)\n\
+            \              GROUP BY l.l_suppkey\n\
+            \            )\n\
+            \            SELECT s.s_suppkey, s.s_name, r.total_revenue\n\
+            \            FROM supplier s\n\
+            \            JOIN revenue0 r ON r.supplier_no = s.s_suppkey\n\
+            \            WHERE r.total_revenue = (SELECT MAX(total_revenue) FROM revenue0)\n\
+            \            ORDER BY s.s_suppkey;\n\
+            \        "
           parameters:
             year: "{{ tpch_params.year }}"
           param_types:
