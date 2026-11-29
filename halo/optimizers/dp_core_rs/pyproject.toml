@@ -1,0 +1,24 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "halo-dp-core-rs"
+version = "0.1.0"
+description = "Rust-backed DP solver for halo.optimizers"
+requires-python = ">=3.12"
+
+# Tell maturin to install the compiled extension as the submodule
+# halo.optimizers._dp_core_rs so Python code can do
+#     from halo.optimizers._dp_core_rs import solve
+# Without this maturin would install a top-level package named after
+# the cdylib instead.
+[tool.maturin]
+module-name = "halo.optimizers._dp_core_rs"
+manifest-path = "Cargo.toml"
+# python-source points to the repo root so the existing halo/optimizers/
+# package directory is the install target. Without this, maturin would
+# create a fresh top-level package named after module-name's first
+# segment and the relative ``from ._dp_core_rs import solve`` import in
+# halo/optimizers/dp.py would not resolve.
+python-source = "../../.."

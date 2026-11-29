@@ -47,9 +47,9 @@ so install the SGLang runtime in its own environment; Halo imports each engine
 lazily, so there `uv pip install "sglang[all]>=0.5.9" pyyaml pulp && uv pip install --no-deps -e .`
 is enough to run SGLang-only templates.
 
-> The DP scheduler has an optional Rust core in the full research build. This
-> demo ships the pure-Python implementation only; the DP solver automatically
-> falls back to Python, producing identical plans.
+> The DP scheduler has an optional Rust core (`halo/optimizers/dp_core_rs`). Until
+> it is built and selected, the DP solver runs its Python implementation; see
+> [Optional Rust core of the DP solver](#optional-rust-core-of-the-dp-solver).
 
 ## Usage
 1. Describe your workflow as a declarative graph (`templates/example_chain.yaml`).
@@ -201,6 +201,55 @@ FineWiki, and TPC-H, and the refinement loop with early exit (E3) over FineWiki.
 `scripts/mock_api.py`, which answers from the same Postgres databases; see
 [`templates/exps/README.md`](templates/exps/README.md) for the data setup, the
 operators, and how to run a template.
+
+## Optional Rust core of the DP solver
+The epoch-DP scheduler (`scheduler_mode="dp"`) has an optional Rust implementation of its
+search in `halo/optimizers/dp_core_rs` ([PyO3](https://pyo3.rs), built with
+[maturin](https://www.maturin.rs)). It only makes planning faster: if the extension is not
+built or not selected, the solver runs the Python implementation in `halo/optimizers/dp.py`.
+
+**Prerequisites.** Python >= 3.12, a stable Rust toolchain ([rustup](https://rustup.rs);
+tested with rustc 1.100 on macOS arm64), a C linker (Xcode command-line tools on macOS,
+`gcc` or `clang` on Linux), and `maturin>=1.7`. The first build downloads the crates pinned
+in `Cargo.lock`.
+
+**Build**, in the virtual environment of the Installation section:
+```bash
+uv pip install "maturin>=1.7,<2.0"
+(cd halo/optimizers/dp_core_rs && maturin develop --release --uv)
+python -c "import halo.optimizers.dp as d; print(d._HAS_DP_RUST)"   # True once the extension loads
+```
+This installs the compiled module as `halo/optimizers/_dp_core_rs*.so` (git-ignored). Drop
+`--uv` in a virtual environment that has `pip`. Build with maturin, not plain `cargo build`:
+the extension leaves the Python symbols to the interpreter, so `cargo build` alone fails to
+link on macOS (`cargo check` works).
+
+**Use.** Set `HALO_DP_USE_RUST=1` in the environment of the process that calls `build_plan`.
+The solver then calls the Rust core, except with `HALO_DP_CPU_COST_MODE=naive` and for
+early-exit loops that are costed with their expected activity (the default for a loop with an
+`expected_continue` prior; `HALO_LOOP_PLAN=n` costs every round with the whole batch). In
+those cases, and if the call fails, it silently runs the Python implementation, so check
+`_HAS_DP_RUST` as above or run the parity script below.
+
+**Same plans?** The Rust core searches the same space with the same cost model and returns a
+plan of the same best cost as the Python solver. The DP often has several equally good plans,
+for example when GPU workers or operators are interchangeable, and the two implementations
+break such ties differently. A plan can therefore put an operator on another one of two
+interchangeable workers, and in the synthetic graphs of the parity script interchangeable
+operators swap epochs. The script reports, per case, how the two plans differ.
+
+**Parity check.**
+```bash
+python scripts/bench_dp_rust_parity.py            # synthetic graphs + templates/exps; M = 3, 8 GPUs; N = 256, 1024
+python scripts/bench_dp_rust_parity.py --strict   # also require identical (worker, node) sets in every epoch
+```
+Each case is planned with both solvers (the templates without a database or network:
+`plan_mode="baseline"`, HTTP operators costed with their declared latency). The script
+verifies that the Rust core actually ran, compares the best cost, the schedule, and the
+selected SQL plans, and prints the planning time of both solvers; `--json PATH` saves the
+table. The early-exit loop template is planned with `HALO_LOOP_PLAN=expected` (Python only,
+reported as `n/a`) and with `HALO_LOOP_PLAN=n`. See the script's docstring for the schedule
+classes and the exit status.
 
 ## Citation
 If you find this project useful, please consider citing our work:

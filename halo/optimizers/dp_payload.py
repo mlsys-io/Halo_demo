@@ -2,7 +2,7 @@
 
 Before this file existed, the payload dict was built inline inside
 ``DPSolver._build_rust_input`` and the Rust ``parse_input`` in
-``halo_dev/optimizers/dp_core_rs/src/lib.rs`` listed the same keys by string.
+``halo/optimizers/dp_core_rs/src/lib.rs`` listed the same keys by string.
 Every new cost-model knob required four parallel edits (config, solver,
 ``_build_rust_input``, ``parse_input``) and silent drift was common.
 
@@ -14,7 +14,7 @@ corresponds to so cross-language reviews stay shallow.
 When you add a field:
 1. Add it here with the right type and a short note.
 2. Add a key extract in ``parse_input`` in
-   ``halo_dev/optimizers/dp_core_rs/src/lib.rs``.
+   ``halo/optimizers/dp_core_rs/src/lib.rs``.
 3. Wire the value through ``DPSolver._build_rust_input``.
 """
 
