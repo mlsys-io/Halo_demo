@@ -674,7 +674,7 @@ class DPSolver:
         if done_mask == self.all_mask:
             return 0.0, [], {}
 
-        # Canonical memo key (D1): two ``worker_states`` tuples that differ
+        # Canonical memo key: two ``worker_states`` tuples that differ
         # only by a permutation of equivalent workers (same kind+capacity,
         # same last_model_id+last_node_id) are mapped to the same cached
         # entry. The cached schedule is stored using canonical worker

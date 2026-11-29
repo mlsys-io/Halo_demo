@@ -1,4 +1,4 @@
-"""Halo_dev package exports."""
+"""Halo package exports."""
 
 from .db import (
     DatabaseExecutor,

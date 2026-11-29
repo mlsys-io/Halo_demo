@@ -163,7 +163,7 @@ class MetricsTracker:
                 else None
             )
 
-        print("\n===== Halo_dev Metrics =====")
+        print("\n===== Halo Metrics =====")
         print(f"Run: {self.run_name or 'unknown'}")
         print(f"Total queries: {self.total_queries}")
         print(f"E2E latency: {e2e:.2f}s")

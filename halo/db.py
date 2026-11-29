@@ -167,7 +167,7 @@ class PostgresDatabaseExecutor(_BaseDatabaseExecutor):
         if psycopg is None:  # pragma: no cover - import guard
             raise RuntimeError(
                 "psycopg is required for PostgresDatabaseExecutor. "
-                "Install halo-dev with the 'psycopg' extra or add psycopg[binary]."
+                "Install halo with the 'postgres' extra or add psycopg[binary]."
             )
         self.dsn = dsn or os.getenv("HALO_PG_DSN")
         self.autocommit = autocommit
