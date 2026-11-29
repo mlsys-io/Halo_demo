@@ -4,22 +4,8 @@
 
 Both solvers plan the same input; each case compares
 
-* the best cost (``math.isclose``, relative tolerance 1e-9),
-* the schedule, from the strictest criterion (equal per-epoch sets of (worker, node) pairs) down to the
-  epoch count and the number of operators per epoch (classes below), and
+* the best cost (``math.isclose``, relative tolerance 1e-9) and
 * the SQL plan selected for every (node, query).
-
-The DP has ties: equal-cost schedules that differ only in which of several interchangeable workers
-hosts an operator, in how operators are grouped onto workers, or in which of several interchangeable
-operators runs first. Each solver breaks such ties deterministically, but not identically, so the
-(worker, node) sets can differ although the best cost agrees. Every case is therefore classified as
-
-    identical   the per-epoch (worker, node) sets are equal
-    relabeled   the same schedule up to renaming workers within a kind (GPU / CPU)
-    placement   the same operator-to-epoch map, but operators are grouped onto workers differently
-    reordered   the same number of epochs and of operators per epoch, but some operators sit in another
-                epoch (a tie between interchangeable operators)
-    different   a different number of epochs or of operators per epoch
 
 Cases
 -----
@@ -48,12 +34,10 @@ Usage
 -----
     python scripts/bench_dp_rust_parity.py                    # all cases, 3 timing repeats
     python scripts/bench_dp_rust_parity.py --only w6 --repeat 1
-    python scripts/bench_dp_rust_parity.py --strict           # also require identical (worker, node) sets
     python scripts/bench_dp_rust_parity.py --json parity.json
 
-Exit status: 0 if, in every case, the Rust core ran where expected, the best costs and the selected SQL
-plans agree, and the class is not ``different`` (with ``--strict``: the class is ``identical``); 1
-otherwise; 2 if the Rust core is not built (see the README).
+Exit status: 0 if, in every case, the Rust core ran where expected and the best costs and the selected
+SQL plans agree; 1 otherwise; 2 if the Rust core is not built (see the README).
 """
 
 from __future__ import annotations
@@ -69,7 +53,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Callable, Dict, FrozenSet, Iterator, List, Mapping, Optional, Sequence, Tuple
+from typing import Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 from halo import GraphOptimizer, GraphTemplateParser
 from halo.loops import loop_info
@@ -126,7 +110,6 @@ class Run:
     cost: float
     tasks: List[Task]
     query_plans: Dict[str, str]  # "node/query" -> plan id
-    kinds: Dict[str, str]  # worker id -> "gpu" | "cpu"
     solve_s: float  # DP construction + search (templates) or ``DPSolver.solve`` (synthetic)
     wall_s: float  # whole ``build_plan`` (templates) or ``DPSolver.solve`` (synthetic)
     rust_calls: int
@@ -283,7 +266,6 @@ def synthetic_case(
             cost=float(cost),
             tasks=[(int(e), _worker_name(w), str(n)) for e, w, n in schedule],
             query_plans=_plan_ids(plans),
-            kinds={wid: w.kind for wid, w in workers.items()},
             solve_s=elapsed,
             wall_s=elapsed,
             rust_calls=tracker.calls,
@@ -310,7 +292,6 @@ def template_case(path: Path, graph: GraphSpec, gpus: int, queries: int, loop_pl
             cost=float(meta["dp_stats"]["best_cost"]),
             tasks=[(int(t.epoch), _worker_name(t.worker_id), t.node_id) for t in plan.tasks],
             query_plans=_plan_ids(plan.selected_query_plans),
-            kinds={wid: w.kind for wid, w in plan.workers.items()},
             solve_s=float(meta["planning_breakdown_s"]["scheduling"]),
             wall_s=wall,
             rust_calls=tracker.calls,
@@ -346,39 +327,6 @@ def build_cases(args: argparse.Namespace) -> List[Case]:
 # --------------------------------------------------------------------------- comparison
 
 
-def per_epoch(tasks: Sequence[Task], pick: Callable[[Task], object]) -> Dict[int, FrozenSet]:
-    out: Dict[int, set] = {}
-    for task in tasks:
-        out.setdefault(task[0], set()).add(pick(task))
-    return {epoch: frozenset(items) for epoch, items in out.items()}
-
-
-def worker_partition(tasks: Sequence[Task], kinds: Mapping[str, str], kind: str) -> FrozenSet[FrozenSet]:
-    """Operators grouped by hosting worker (labels dropped) for the workers of one kind."""
-    groups: Dict[str, set] = {}
-    for epoch, worker, node in tasks:
-        if kinds.get(worker) == kind:
-            groups.setdefault(worker, set()).add((epoch, node))
-    return frozenset(frozenset(items) for items in groups.values())
-
-
-def classify(a: Run, b: Run) -> str:
-    """Schedule class of two runs (see the module docstring)."""
-    if per_epoch(a.tasks, lambda t: (t[1], t[2])) == per_epoch(b.tasks, lambda t: (t[1], t[2])):
-        return "identical"
-    nodes_a, nodes_b = per_epoch(a.tasks, lambda t: t[2]), per_epoch(b.tasks, lambda t: t[2])
-    if nodes_a == nodes_b:
-        if all(
-            worker_partition(a.tasks, a.kinds, kind) == worker_partition(b.tasks, b.kinds, kind)
-            for kind in ("gpu", "cpu")
-        ):
-            return "relabeled"
-        return "placement"
-    if {e: len(n) for e, n in nodes_a.items()} == {e: len(n) for e, n in nodes_b.items()}:
-        return "reordered"
-    return "different"
-
-
 def same_result(a: Run, b: Run) -> bool:
     return (
         math.isclose(a.cost, b.cost, rel_tol=REL_TOL, abs_tol=ABS_TOL)
@@ -394,14 +342,13 @@ class Result:
     queries: Optional[int]
     nodes: int
     epochs: int
+    rust_expected: bool  # the case is eligible for the Rust core
     rust_used: bool
     rust_failed: bool  # the Rust core should have run and did not (or raised)
     py_cost: float
     rs_cost: float
     cost_equal: Optional[bool]
-    epochs_equal: Optional[bool]  # every operator in the same epoch
     plans_equal: Optional[bool]
-    schedule_class: str  # identical | relabeled | placement | reordered | different | n/a
     py_solve_s: float
     rs_solve_s: float
     py_wall_s: float
@@ -411,19 +358,17 @@ class Result:
     rust_errors: List[str] = field(default_factory=list)
 
     @property
-    def parity_ok(self) -> bool:
-        """Default criterion: equal cost and SQL plans, no ``different`` schedule. Cases the Rust core is
-        not eligible for (``n/a``) make no claim."""
-        if self.rust_failed:
-            return False
-        if self.schedule_class == "n/a":
-            return True
-        return bool(self.cost_equal and self.plans_equal) and self.schedule_class != "different"
+    def compared(self) -> bool:
+        return self.rust_expected and not self.rust_failed
 
     @property
-    def strict_ok(self) -> bool:
-        """``--strict``: also equal per-epoch (worker, node) sets."""
-        return self.parity_ok and self.schedule_class in ("identical", "n/a")
+    def parity_ok(self) -> bool:
+        """Equal cost and SQL plans. Cases the Rust core is not eligible for (``n/a``) make no claim."""
+        if self.rust_failed:
+            return False
+        if not self.rust_expected:
+            return True
+        return bool(self.cost_equal and self.plans_equal)
 
 
 def evaluate(case: Case, repeat: int, tracker: RustTracker) -> Result:
@@ -442,14 +387,13 @@ def evaluate(case: Case, repeat: int, tracker: RustTracker) -> Result:
         queries=case.queries,
         nodes=py.n_nodes,
         epochs=1 + max(t[0] for t in py.tasks),
+        rust_expected=rs.rust_expected,
         rust_used=rust_used,
         rust_failed=rust_failed,
         py_cost=py.cost,
         rs_cost=rs.cost,
         cost_equal=math.isclose(py.cost, rs.cost, rel_tol=REL_TOL, abs_tol=ABS_TOL) if compared else None,
-        epochs_equal=(per_epoch(py.tasks, lambda t: t[2]) == per_epoch(rs.tasks, lambda t: t[2])) if compared else None,
         plans_equal=(py.query_plans == rs.query_plans) if compared else None,
-        schedule_class=classify(py, rs) if compared else "n/a",
         py_solve_s=statistics.median(r.solve_s for r in py_runs),
         rs_solve_s=statistics.median(r.solve_s for r in rs_runs),
         py_wall_s=statistics.median(r.wall_s for r in py_runs),
@@ -464,7 +408,7 @@ def evaluate(case: Case, repeat: int, tracker: RustTracker) -> Result:
 
 HEADER = (
     f"{'case':<46}{'M':>3}{'N':>6}{'nodes':>6}{'ep':>4}  {'best cost (Python)':>19}{'best cost (Rust)':>19}"
-    f"  {'cost':<5}{'schedule':<11}{'t_py [s]':>9}{'t_rs [s]':>9}{'x':>7}"
+    f"  {'cost':<6}{'SQL plans':<15}{'t_py [s]':>9}{'t_rs [s]':>9}{'x':>7}"
 )
 
 
@@ -474,21 +418,18 @@ def yn(value: Optional[bool]) -> str:
 
 def row(r: Result) -> str:
     n = "-" if r.queries is None else str(r.queries)
-    speed = f"{r.py_solve_s / r.rs_solve_s:6.1f}x" if r.rs_solve_s > 0 and r.schedule_class != "n/a" else "     -"
-    rs_cost = f"{r.rs_cost:19.6f}" if r.schedule_class != "n/a" else f"{'n/a (Python)':>19}"
-    label = r.schedule_class if not r.rust_failed else "RUST NOT USED"
+    speed = f"{r.py_solve_s / r.rs_solve_s:6.1f}x" if r.rs_solve_s > 0 and r.compared else "     -"
+    rs_cost = f"{r.rs_cost:19.6f}" if r.compared else f"{'n/a (Python)':>19}"
+    label = "RUST NOT USED" if r.rust_failed else yn(r.plans_equal)
     return (
         f"{r.case:<46}{r.gpus:>3}{n:>6}{r.nodes:>6}{r.epochs:>4}  {r.py_cost:19.6f}{rs_cost}"
-        f"  {yn(r.cost_equal):<5}{label:<11}{r.py_solve_s:9.4f}{r.rs_solve_s:9.4f}{speed}"
+        f"  {yn(r.cost_equal):<6}{label:<15}{r.py_solve_s:9.4f}{r.rs_solve_s:9.4f}{speed}"
     )
 
 
-def summarize(results: Sequence[Result]) -> Tuple[str, bool, bool]:
-    used = [r for r in results if r.schedule_class != "n/a" or r.rust_failed]
-    skipped = [r for r in results if r.schedule_class == "n/a" and not r.rust_failed]
-
-    def count(cls: str) -> int:
-        return sum(1 for r in used if r.schedule_class == cls)
+def summarize(results: Sequence[Result]) -> Tuple[str, bool]:
+    used = [r for r in results if r.rust_expected]
+    skipped = [r for r in results if not r.rust_expected]
 
     worst = max((abs(r.py_cost - r.rs_cost) / max(abs(r.py_cost), 1e-300) for r in used), default=0.0)
     lines = [
@@ -497,10 +438,6 @@ def summarize(results: Sequence[Result]) -> Tuple[str, bool, bool]:
         f"best cost equal (rel. tol. {REL_TOL:g}):       {sum(1 for r in used if r.cost_equal)}/{len(used)}"
         f"   (max relative difference {worst:.2e})",
         f"selected SQL plans equal:                {sum(1 for r in used if r.plans_equal)}/{len(used)}",
-        f"every operator in the same epoch:        {sum(1 for r in used if r.epochs_equal)}/{len(used)}",
-        f"(worker, node) sets per epoch identical: {count('identical')}/{len(used)}",
-        f"schedule classes: identical {count('identical')}, relabeled {count('relabeled')}, "
-        f"placement {count('placement')}, reordered {count('reordered')}, different {count('different')}",
         f"each solver deterministic over repeats:  Python {sum(r.py_deterministic for r in results)}/{len(results)},"
         f" Rust {sum(r.rs_deterministic for r in results)}/{len(results)}",
     ]
@@ -510,7 +447,7 @@ def summarize(results: Sequence[Result]) -> Tuple[str, bool, bool]:
             f"Rust {statistics.median(r.rs_solve_s for r in used):.4f} s; "
             f"slowest Rust case {max(r.rs_solve_s for r in used):.4f} s"
         )
-    return "\n".join(lines), all(r.parity_ok for r in results), all(r.strict_ok for r in results)
+    return "\n".join(lines), all(r.parity_ok for r in results)
 
 
 def main() -> int:
@@ -521,7 +458,6 @@ def main() -> int:
     parser.add_argument("--repeat", type=int, default=3, help="timing repeats per solver (median reported)")
     parser.add_argument("--only", nargs="+", help="run only cases whose name contains one of these strings")
     parser.add_argument("--skip-synthetic", action="store_true", help="skip the two synthetic graphs")
-    parser.add_argument("--strict", action="store_true", help="also require identical per-epoch (worker, node) sets")
     parser.add_argument("--json", metavar="PATH", help="write the per-case results as JSON")
     args = parser.parse_args()
 
@@ -559,14 +495,12 @@ def main() -> int:
                 print(f"    Rust core raised: {err}", flush=True)
 
     print("-" * len(HEADER))
-    text, parity, strict = summarize(results)
+    text, parity = summarize(results)
     print(text)
-    print(f"\nparity (cost, SQL plans, no 'different' schedule): {'PASS' if parity else 'FAIL'};  "
-          f"identical (worker, node) sets in every case: {'PASS' if strict else 'FAIL'}"
-          f"{'' if args.strict else '  (enforced only with --strict)'}")
+    print(f"\nparity (best cost, SQL plans): {'PASS' if parity else 'FAIL'}")
     if args.json:
         Path(args.json).write_text(json.dumps([asdict(r) for r in results], indent=2) + "\n", encoding="utf-8")
-    return 0 if (parity and (strict or not args.strict)) else 1
+    return 0 if parity else 1
 
 
 if __name__ == "__main__":

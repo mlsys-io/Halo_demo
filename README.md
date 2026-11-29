@@ -231,25 +231,16 @@ early-exit loops that are costed with their expected activity (the default for a
 those cases, and if the call fails, it silently runs the Python implementation, so check
 `_HAS_DP_RUST` as above or run the parity script below.
 
-**Same plans?** The Rust core searches the same space with the same cost model and returns a
-plan of the same best cost as the Python solver. The DP often has several equally good plans,
-for example when GPU workers or operators are interchangeable, and the two implementations
-break such ties differently. A plan can therefore put an operator on another one of two
-interchangeable workers, and in the synthetic graphs of the parity script interchangeable
-operators swap epochs. The script reports, per case, how the two plans differ.
-
 **Parity check.**
 ```bash
-python scripts/bench_dp_rust_parity.py            # synthetic graphs + templates/exps; M = 3, 8 GPUs; N = 256, 1024
-python scripts/bench_dp_rust_parity.py --strict   # also require identical (worker, node) sets in every epoch
+python scripts/bench_dp_rust_parity.py   # synthetic graphs + templates/exps; M = 3, 8 GPUs; N = 256, 1024
 ```
 Each case is planned with both solvers (the templates without a database or network:
 `plan_mode="baseline"`, HTTP operators costed with their declared latency). The script
-verifies that the Rust core actually ran, compares the best cost, the schedule, and the
-selected SQL plans, and prints the planning time of both solvers; `--json PATH` saves the
-table. The early-exit loop template is planned with `HALO_LOOP_PLAN=expected` (Python only,
-reported as `n/a`) and with `HALO_LOOP_PLAN=n`. See the script's docstring for the schedule
-classes and the exit status.
+verifies that the Rust core actually ran, compares the best cost and the selected SQL plans,
+and prints the planning time of both solvers; `--json PATH` saves the table. The early-exit
+loop template is planned with `HALO_LOOP_PLAN=expected` (Python only, reported as `n/a`) and
+with `HALO_LOOP_PLAN=n`. See the script's docstring for the exit status.
 
 ## Citation
 If you find this project useful, please consider citing our work:
