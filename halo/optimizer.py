@@ -8,9 +8,10 @@ from typing import Any, Dict, List, Mapping, Sequence, Set, Tuple
 
 from .executor import template_level_ops
 from .loops import activity_fractions
-from .optimizers.dp import DPSolver, QuerySignature, WorkerState
+from .optimizers.dp import DPSolver, WorkerState
 from .optimizers.topo_utils import default_worker_filter
 from .utils import http_cost
+from .costmodel import LLMCostModel
 from .optimizers import (
     build_continuous_milp_plan,
     build_greedy_cost_plan,
@@ -84,6 +85,12 @@ def _lineage_rho() -> float:
     if raw is None or not raw.strip():
         return 0.9
     return float(raw)
+
+
+# SQL: seconds per EXPLAIN cost unit, one value per database: the median measured time per cost unit of the statements of the
+# paper's measured runs on the local PostgreSQL of its testbed. A database without an entry keeps the generic scale.
+SQL_SCALE_BY_DB = {"imdb": 7.1e-7, "finewiki": 2.8e-5, "tpch": 1.1e-7}
+SQL_SCALE_DEFAULT = 3.65e-6
 
 
 class GraphOptimizer:
@@ -202,10 +209,20 @@ class GraphOptimizer:
         # the pre-calibration plans. Full price (1.0) matches the measured initial loads better
         # (13.1 + 0.99|m| with three GPUs loading at once) but changes the W1/W3/W5 plans.
         self._model_init_first_factor = _env_float("HALO_COST_MODEL_INIT_FIRST_FACTOR", 0.5)
+        # T_infer = (a |m| + b N) kappa_v. The planner (epoch DP, MILP oracle) uses a = 0.5, b = 0.11, the least-squares fit of
+        # the measured per-instance busy time of the LLM operators (87 template x N configurations on the paper's testbed).
+        # The greedy (HEFT) baseline, the runtime steal rule and the CPU dispatch priority keep a = 0.25, b = 0.15
+        # (``_exec_cost``), the constants they were evaluated with.
+        self._plan_a = _env_float("HALO_COST_LLM_BASE_SEC_PER_B", 0.5)
+        self._plan_b = _env_float("HALO_COST_LLM_INPUT_SEC", 0.11)
         self._llm_base_sec_per_b = _env_float("HALO_COST_LLM_BASE_SEC_PER_B", 0.25)
         self._llm_input_sec = _env_float("HALO_COST_LLM_INPUT_SEC", 0.15)
+        # Memory factor of the epoch cost (kappa_v of T_infer): halo/costmodel.py. ``micro_batch`` is the engine window
+        # the runner admits (--max-batch-size).
+        self._cm = None
+        self.micro_batch = 256
         self._db_input_sec = _env_float("HALO_COST_DB_INPUT_SEC", 0.05)
-        self._raw_cost_scale = 3.65e-6
+        self._raw_cost_scale = SQL_SCALE_DEFAULT  # the database's own scale once build_plan knows it (SQL_SCALE_BY_DB)
         self._epoch_penalty_weight = float(epoch_penalty_weight)
         # Number of input queries in the cost model (user queries in one batch/run).
         # Defaults to 1; build_plan can override it via input_query_count (runners usually pass --sample-count).
@@ -274,6 +291,12 @@ class GraphOptimizer:
             self._input_query_count = max(1, int(inferred))
         else:
             self._input_query_count = max(1, int(input_query_count))
+
+        self._cm = LLMCostModel(graph, sample_contexts, self._input_query_count, micro_batch=self.micro_batch,
+                                plan_choices=plan_choices)
+        dbname = getattr(self._plan_evaluator, "dbname", None)
+        if dbname in SQL_SCALE_BY_DB:
+            self._raw_cost_scale = SQL_SCALE_BY_DB[dbname]
 
         # When a graph mixes DB + HTTP nodes, ensure we have at least 2 CPU
         # workers so HTTP sleeps cannot stall DB dispatch on the same thread.
@@ -369,9 +392,7 @@ class GraphOptimizer:
             worker_ids=worker_ids,
             plan_choices=plan_choices,
             window_size=self.last_query_window,
-            exec_cost_fn=self._exec_cost,
-            cache_multiplier_fn=self._cache_multiplier,
-            cache_multiplier_floor=self._CACHE_MULTIPLIER_FLOOR,
+            exec_cost_fn=self._planner_exec_cost,
             model_init_cost_fn=self._model_init_cost,
             llm_cache_bonus_fn=self._llm_cache_bonus,
             node_ids=schedulable_ids,
@@ -540,7 +561,7 @@ class GraphOptimizer:
             schedulable_ids=schedulable_ids,
             node_worker_options=node_worker_options,
             plan_choices=plan_choices,
-            exec_cost_fn=self._exec_cost,
+            exec_cost_fn=self._planner_exec_cost,
             model_init_cost_fn=self._model_init_cost,
             llm_cache_bonus_fn=self._llm_cache_bonus,
             raw_cost_scale=self._raw_cost_scale,
@@ -700,10 +721,30 @@ class GraphOptimizer:
         if is_llm_engine(node.engine):
             size_b = self._model_size_b(node)
             input_factor = self._llm_input_sec * n_eff
-            return self._llm_base_sec_per_b * size_b + input_factor
+            # T_infer = (a|m| + bN) * kappa_v; kappa_v = 1 while the engine's KV cache holds the micro-batch in flight (within the
+            # footprint estimate's error)
+            return (self._llm_base_sec_per_b * size_b + input_factor) * self._llm_model(node).kappa(node, n_eff)
         if node.engine == "http":
             return self._http_exec_cost(node) * active
         return self._db_input_sec * n_eff
+
+    def _planner_exec_cost(self, node: Node, worker: Worker) -> float:
+        """Execution cost of the epoch DP and the MILP oracle: an LLM operator costs T_infer = (a |m| + b N) kappa_v with the
+        calibrated a, b (paper Table 3); every other engine costs what ``_exec_cost`` says."""
+        if not is_llm_engine(node.engine):
+            return self._exec_cost(node, worker)
+        active = getattr(self, "_node_activity", {}).get(node.id, 1.0)
+        n_queries = max(1, int(getattr(self, "_input_query_count", 1)))
+        n_eff = n_queries if active == 1.0 else n_queries * active
+        return (self._plan_a * self._model_size_b(node) + self._plan_b * n_eff) * self._llm_model(node).kappa(node, n_eff)
+
+    def _llm_model(self, node: Node) -> LLMCostModel:
+        """Memory factors of the graph being planned (a one-operator model before any plan was built)."""
+        cm = getattr(self, "_cm", None)
+        if cm is None or node.id not in cm.graph.nodes:
+            solo = GraphSpec(name="solo", description="", nodes={node.id: node}, edges=())
+            cm = LLMCostModel(solo, None, int(getattr(self, "_input_query_count", 1)), micro_batch=self.micro_batch)
+        return cm
 
     def _greedy_score(self, node: Node, worker: Worker, load: int, last_model: str | None) -> float:
         """Greedy scheduler score: execution cost + switch cost + load cost."""
@@ -850,24 +891,6 @@ class GraphOptimizer:
         cost = choice.cost if choice.cost is not None else float("inf")
         raw = choice.raw_cost if choice.raw_cost is not None else float("inf")
         return (float(cost), float(raw), choice.plan_id)
-
-    # Smallest SQL buffer-cache discount factor; also the proven floor handed to DPSolver's lower bound.
-    _CACHE_MULTIPLIER_FLOOR = 0.5
-
-    # Coarse footprint-based cache discount
-    def _cache_multiplier(self, window: Sequence[QuerySignature], choice: QueryPlanChoice) -> float:
-        base_fp = choice.footprints or {}
-        if not base_fp or not window:
-            return 1.0
-        overlap = 0.0
-        for sig in window:
-            fp = dict(sig.footprints)
-            for name, weight in fp.items():
-                if name in base_fp:
-                    overlap += min(weight, base_fp[name])
-        if overlap <= 0:
-            return 1.0
-        return max(self._CACHE_MULTIPLIER_FLOOR, 1.0 - 0.01 * overlap)
 
     # Model initialization cost (LLM nodes only: vLLM / SGLang); last_model is an llm_model_key
     def _model_init_cost(self, node: Node, last_model: str | None) -> float:

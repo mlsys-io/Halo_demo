@@ -17,6 +17,7 @@ from . import lifecycle, lifespan
 from .db import DatabaseExecutor, DefaultDatabaseExecutor
 from .engines import make_llm_provider
 from .models import ExecutionPlan, Node, is_llm_engine
+from .planfaith import plan_faithful_enabled
 from .utils import env_flag
 from .executor import (
     BatchMemo,
@@ -119,7 +120,9 @@ def with_gpu_streaming(engine_kwargs: Mapping[str, Any] | None) -> Dict[str, Any
     that wants streaming GPU workers. Precedence: its own entry, then HALO_GPU_STREAMING,
     then ``GPU_STREAMING_DEFAULT``."""
     kwargs = dict(engine_kwargs or {})
-    if kwargs.get("gpu_streaming") is None:
+    if plan_faithful_enabled():
+        kwargs["gpu_streaming"] = False  # plan-faithful: blocking GPU workers, no overlap on a worker
+    elif kwargs.get("gpu_streaming") is None:
         kwargs["gpu_streaming"] = env_flag("HALO_GPU_STREAMING", GPU_STREAMING_DEFAULT)
     return kwargs
 
@@ -784,7 +787,8 @@ def cpu_worker_loop(
     """
     db_executor_factory = db_executor_factory or DefaultDatabaseExecutor
     executor_kwargs = dict(executor_kwargs or {})
-    tool_task_concurrency = TOOL_TASK_CONCURRENCY
+    # plan-faithful runtime: one tool task at a time (its instances still use the executors' pools)
+    tool_task_concurrency = 1 if plan_faithful_enabled() else TOOL_TASK_CONCURRENCY
     http_concurrency = executor_kwargs.get("db_concurrency", 1) or 1
     # With concurrent tasks, the backend bounds must hold across tasks (including
     # statements and calls a task runs inline); a serial worker needs no extra bound.

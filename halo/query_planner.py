@@ -43,6 +43,8 @@ class QueryPlanEvaluator:
         base_context: Mapping[str, Any] | None = None,
     ) -> None:
         self._explainers: List[PostgresPlanExplainer] = []
+        # database of the EXPLAINed statements (selects the planner's SQL cost scale)
+        self.dbname = (explainer_connect_kwargs or {}).get("dbname")
 
         if explainer_factory is not None:
             def factory() -> PostgresPlanExplainer:
@@ -341,7 +343,9 @@ def plan_evaluator_from_env(env: Mapping[str, str] | None = None) -> QueryPlanEv
     def factory() -> PostgresPlanExplainer:
         return PostgresPlanExplainer(dsn=dsn, connect_kwargs=dict(connect_kwargs))
 
-    return QueryPlanEvaluator(explainer_factory=factory)
+    evaluator = QueryPlanEvaluator(explainer_factory=factory)
+    evaluator.dbname = connect_kwargs.get("dbname")
+    return evaluator
 
 
 def _plan_db_connect_kwargs(env: Mapping[str, str]) -> Dict[str, object]:

@@ -19,10 +19,12 @@ from ..db import (
 )
 from ..executor import BatchMemo
 from ..gpu_auto import auto_min_room, auto_window_instances, gpu_auto_enabled
+from .. import lineage as _lin
 from ..loops import build_loop_plan, exit_holds
 from ..models import ExecutionPlan, ExecutionTask, GraphSpec, is_llm_engine, llm_model_key
 from ..monitoring import ProgressMonitor, start_progress_monitor
-from ..steal import ServiceEstimator, committed_floor, gpu_window as resolve_gpu_window, min_shrunk_batch, running_phase_factor, steal_blocked_enabled, steal_gain, steal_margin, stealer_window, tail_steal_enabled
+from ..planfaith import pf_strict_enabled, plan_faithful_enabled, worker_sequences
+from ..steal import ServiceEstimator, committed_floor, join_allowed, keeps_serving, terminal_join, load_blocks, returned_may_take, gpu_window as resolve_gpu_window, min_shrunk_batch, running_phase_factor, steal_blocked_enabled, steal_gain, steal_margin, stealer_window, tail_steal_enabled
 from ..worker import (
     ResultMessage,
     TaskMessage,
@@ -264,6 +266,7 @@ class MultiProcessGraphProcessor:
         max_tool_inflight: int | None = None,
         tail_steal: bool | None = None,
         gpu_window: int | None = None,
+        plan_faithful: bool | None = None,
     ):
         self.engine_kwargs = engine_kwargs or {}
         # Backpressure: at most this many query instances in flight per CPU (tool)
@@ -277,6 +280,9 @@ class MultiProcessGraphProcessor:
                 self.max_batch_size = None
         self.executor_kwargs = executor_kwargs or {}
         self.executor_kwargs.setdefault("db_concurrency", 32)
+        self.plan_faithful = plan_faithful  # HALO_PLAN_FAITHFUL (halo/planfaith.py): the plan as planned, every scheduler alike
+        if plan_faithful_enabled(plan_faithful):
+            self.executor_kwargs["db_concurrency"] = 32
         # Size the PG connection pool to at least ``db_concurrency`` so the
         # ThreadPoolExecutor inside DBNodeExecutor doesn't fall back to
         # creating one-off connections (TCP + auth handshake per call).
@@ -307,6 +313,7 @@ class MultiProcessGraphProcessor:
         # Optional planner object (``GraphOptimizer``) for the steal rule's fallback estimates.
         self.steal_cost_model: Any = None
         self.steal_stats: Dict[str, Any] = {}
+        self.pf_stats: Dict[str, Any] = {}
         # Results of template-level operators, shared by all CPU workers for one batch.
         self._batch_memo = BatchMemo()
         # Early-exit loops of the last batch: loop id -> rounds executed by each query instance
@@ -614,7 +621,10 @@ class MultiProcessGraphProcessor:
         # number the CPU operators on their own counter, so a tool can sit in a later epoch than an operator that waits
         # for it; the barrier would then wait for that operator's epoch while the operator waits for the tool.
         barrier_epoch: Dict[str, int] = {nid: task.epoch for nid, task in task_map.items()}
-        if self.enforce_epoch_barrier:
+        pf_on = plan_faithful_enabled(self.plan_faithful)
+        pf_strict = pf_on and pf_strict_enabled()  # operator-level precedence and no preloading (Table 4's plan-level execution)
+        use_barrier = self.enforce_epoch_barrier and not pf_on  # plan-faithful: no global epoch barrier
+        if use_barrier:
             indegree = {nid: sum(1 for d in dependencies.get(nid, ()) if d in task_map) for nid in task_map}
             frontier = [nid for nid, deg in indegree.items() if deg == 0]
             while frontier:
@@ -629,8 +639,10 @@ class MultiProcessGraphProcessor:
         node_specs = graph.nodes
         all_nodes = set(task_map.keys())
         # A CPU worker takes every ready tool task and starts them best-priority-first (epoch, depth of the LLM
-        # operators fed, plan order), so it never idles while ready tool work exists.
+        # operators fed, planner cost of the operator fed, largest first, plan order), so it never idles while ready
+        # tool work exists. See _cpu_task_ranks for the epoch and the cost.
         tool_depth = self._tool_feed_depths(graph, all_nodes)
+        cpu_rank = self._cpu_task_ranks(graph, task_map, all_nodes)
         batch_size = len(contexts)
         total_work = len(plan.tasks) * batch_size
         db_total_units = 0
@@ -765,13 +777,22 @@ class MultiProcessGraphProcessor:
 
         min_epoch_incomplete: int | None = None  # epoch barrier: the only epoch that may dispatch (None: no barrier)
 
+        def op_open(nid: str) -> bool:
+            """Strict plan-faithful: every instance of every dependency of ``nid`` is complete."""
+            return not any(d in task_map for d in dependencies.get(nid, ()))
+
         def worker_has_ready_same_model(model_name: str | None, worker_id: str) -> bool:
             """Whether ``worker_id`` has a ready instance of an operator of ``model_name`` that can dispatch now. With the
             epoch barrier an operator of a later epoch cannot, so it must not keep the GPU on its model: the operator
             of the open epoch that needs another model would wait for it, and it for the barrier."""
             if not model_name:
                 return False
+            pf_cur = pf_current(worker_id) if pf_on else None
             for nid in llm_nodes_by_wm.get((worker_id, model_name), ()):
+                if pf_on and nid != pf_cur:
+                    continue  # plan-faithful: only the worker's current operator can dispatch, so only it keeps the model
+                if pf_strict and not op_open(nid):
+                    continue
                 if ready.get(nid) and (
                     min_epoch_incomplete is None or (nid in task_map and barrier_epoch[nid] == min_epoch_incomplete)
                 ):
@@ -780,7 +801,7 @@ class MultiProcessGraphProcessor:
 
         # ---- tail work stealing (HALO_TAIL_STEAL=1, halo/steal.py). Every use below is guarded by
         # ``steal_on``; with the switch off none of this state is read or written.
-        steal_on = tail_steal_enabled(self.tail_steal)
+        steal_on = tail_steal_enabled(self.tail_steal) and not pf_on
         window = resolve_gpu_window(self.gpu_window) if steal_on else 0
         thief_window = stealer_window() if steal_on else 0
         phase = running_phase_factor() if steal_on else 1.0
@@ -793,7 +814,7 @@ class MultiProcessGraphProcessor:
         batch_owner: Dict[int, str] = {}
         batch_node: Dict[int, str] = {}
         batch_n: Dict[int, int] = {}
-        loading_until: Dict[str, float] = {}  # thief -> time its model load is expected to end
+        loading_until: Dict[str, float] = {}  # worker -> time its outstanding model load is expected to end
         gpu_streams = bool(with_gpu_streaming(self.engine_kwargs).get("gpu_streaming")) if steal_on else False
         # ---- automatic GPU admission (HALO_GPU_AUTO=1, halo/gpu_auto.py): streaming workers hold at most one
         # micro-batch of instances in their engine, refilled in plan order. Needs the steal bookkeeping (window
@@ -813,12 +834,26 @@ class MultiProcessGraphProcessor:
         # handles its queue in order): (time, model, first) for a configuration that loads a model, None for a no-op one.
         pending_acks: Dict[str, Deque[tuple[float, str, bool] | None]] = defaultdict(deque)
         stealers_of: Dict[str, List[str]] = defaultdict(list)  # node -> workers serving it by stealing
-        stealer_node: Dict[str, str] = {}  # worker -> node it serves by stealing
+        # Operators a worker serves besides its own plan (it holds their model): worker -> nodes in the order they were
+        # taken, the inverse of ``stealers_of``. A worker is a *thief* (``thieves``: thief window, no own ready work) or,
+        # once its own ready work uses the same model, a *home server* (normal window); it may serve several operators.
+        served: Dict[str, List[str]] = {}
+        thieves: Set[str] = set()
+        joined: Set[str] = set()  # workers that joined a sharded operator (see try_steals): its instances are their plan now
         declined: Set[tuple[str, str]] = set()
         returned_home: Set[str] = set()  # workers that left a blocked plan for a steal and came back: once per worker
         steal_blocked = steal_on and steal_blocked_enabled()
-        self.steal_stats = {"steals": 0, "declined": 0, "window": window, "enabled": steal_on, "blocked": steal_blocked}
+        self.steal_stats = {"steals": 0, "joins": 0, "declined": 0, "window": window, "enabled": steal_on, "blocked": steal_blocked}
         planned_cache: Dict[str, float | None] = {}
+        # The plan's terminal join (steal.terminal_join), if it has one: the tail operator that merges independent GPU branches.
+        # A GPU that drains may join it before any of its instances is ready (it loads the model while the branches finish), and
+        # once several GPUs serve it its instances are pulled in chunks (see ``tail_rooms``). None for every other plan.
+        tj_node: str | None = None
+        if steal_on:
+            tj_node = terminal_join(
+                {nid: tuple(dependencies.get(nid, ())) for nid in task_map},
+                lambda n: node_specs.get(n) is not None and is_llm_engine(node_specs[n].engine),
+                {nid: (tuple(a) if isinstance(a, (list, tuple)) else (a,)) for nid, a in node_worker.items()})
 
         def planned_per_instance(nid: str) -> float | None:
             """Planner cost of one instance of LLM operator ``nid`` (None without a cost model)."""
@@ -845,7 +880,12 @@ class MultiProcessGraphProcessor:
             return model_load_time(nid)
 
         def model_load_time(nid: str) -> float:
-            """Seconds to load the model of ``nid`` on a GPU that does not hold it (see :func:`load_cost`)."""
+            """Seconds to load the model of ``nid`` on a GPU that does not hold it (see :func:`load_cost`). A measured load
+            (config sent -> loaded acknowledgement) is the engine's own initialisation plus about 0.4 s for shutting the old
+            engine down: configurations are only sent to idle workers, so the acknowledgement never waits behind a batch.
+            A worker's first load is 11-17% above a later load of the same model in the evaluation logs (cold weights, engines
+            starting together); capping it with the planner's estimate would remove that but was left out (it turns a
+            replayed redundancy-sweep W5 cell 3.4% slower in the exact-estimate simulation)."""
             node = node_specs[nid]
             model = llm_model_key(node) or ""
             measured = estimator.load_time(model)
@@ -875,6 +915,36 @@ class MultiProcessGraphProcessor:
                 if undispatched_left(nid):
                     return True
             return False
+
+        # ---- plan-faithful runtime (HALO_PLAN_FAITHFUL=1, halo/planfaith.py): every worker works through its own
+        # sequence of operators and takes instances only of the first one that still has undispatched instances.
+        pf_seq: Dict[str, List[str]] = {}
+        if pf_on:
+            pf_key: Dict[str, tuple] = {}
+            pf_workers: Dict[str, tuple] = {}
+            for nid, t in task_map.items():
+                wa = t.worker_id
+                pf_workers[nid] = tuple(wa) if isinstance(wa, (list, tuple)) else (wa,)
+                nd = node_specs.get(nid)
+                if nd is not None and is_llm_engine(nd.engine):
+                    pf_key[nid] = (t.epoch, 0, 0.0, plan_order.get(nid, 0))
+                else:
+                    r = cpu_rank.get(nid, (t.epoch, 0.0))  # the processor's CPU dispatch rule, as with the switch off
+                    pf_key[nid] = (r[0], tool_depth.get(nid, 0), r[1], plan_order.get(nid, 0))
+            pf_seq, pf_repairs = worker_sequences(
+                {nid: tuple(d for d in dependencies.get(nid, ()) if d in task_map) for nid in task_map},
+                pf_workers, pf_key,
+                skip=frozenset(nid for nid in task_map if node_specs.get(nid) is not None and node_specs[nid].type == "input"),
+            )
+            self.pf_stats = {"sequences": {w: list(s) for w, s in pf_seq.items()}, "repairs": pf_repairs}
+            lifespan.mark("plan_faithful", role="coordinator", repairs=pf_repairs)
+
+        def pf_current(wid: str) -> str | None:
+            """The first operator of ``wid``'s sequence that still has undispatched instances."""
+            for nid in pf_seq.get(wid, ()):
+                if undispatched_left(nid):
+                    return nid
+            return None
 
         def plan_ready(wid: str) -> bool:
             """Is some instance of an LLM operator the plan gives ``wid`` ready to dispatch now?"""
@@ -923,20 +993,63 @@ class MultiProcessGraphProcessor:
             """Does ``wid`` hold its window of micro-batches? The window is counted in instances (``window`` x
             ``max_batch_size``) so that a straggler of a nearly finished streaming batch does not hold a whole
             slot (a batch frees its share as its instances are reported); without a batch size it counts batches."""
-            limit = thief_window if wid in stealer_node else window
+            limit = thief_window if wid in thieves else window
             if self.max_batch_size:
-                cap = auto_cap if auto_on and wid not in stealer_node else limit * self.max_batch_size
+                cap = auto_cap if auto_on and wid not in thieves else limit * self.max_batch_size
                 return worker_inflight_counts.get(wid, 0) >= cap
             return worker_batches[wid] >= limit
 
         def can_take(wid: str, desired: str | None) -> bool:
             """Would the window and the model-lock rule let ``wid`` take a batch of ``desired`` now?"""
-            if at_window(wid):
-                return False
+            if at_window(wid) or load_blocks(wid in config_sent, last_model_by_worker.get(wid), desired):
+                return False  # (an outstanding load of another model: the worker is not idle, the batch waits)
             locked = worker_lock_model.get(wid)
             if locked is None or locked == desired:
                 return True
             return worker_inflight_counts.get(wid, 0) <= 0 and not worker_has_ready_same_model(locked, wid)
+
+        anc_cache: Dict[str, Set[str]] = {}
+
+        def ancestors(nid: str) -> Set[str]:
+            if nid not in anc_cache:
+                seen: Set[str] = set()
+                stack = list(dependencies.get(nid, ()))
+                while stack:
+                    d = stack.pop()
+                    if d not in seen:
+                        seen.add(d)
+                        stack.extend(dependencies.get(d, ()))
+                anc_cache[nid] = seen
+            return anc_cache[nid]
+
+        def next_needed(wid: str) -> str | None:
+            """The first operator of ``wid``'s plan that still has instances to dispatch and that no other server which
+            holds its model takes over (the operator the GPU's next preload is for)."""
+            covered = {n for w2, ns in served.items() if w2 != wid for n in ns
+                       if last_model_by_worker.get(w2) == (llm_model_key(node_specs[n]) or "")} if served else ()
+            for nid in gpu_preload_plan.get(wid, ()):
+                if nid in task_map and undispatched_left(nid) and nid not in covered:
+                    return nid
+            return None
+
+        def evicts_next(wid: str, nid: str) -> bool:
+            """Opportunistic execution (paper §5): would ``wid`` switch to the model of ``nid``, an operator that is not its
+            next planned one, and so evict the model that next planned operator needs? Then the GPU would have to come
+            back to it (A -> B -> A), so ``nid`` waits. Exceptions: the GPU has no planned work left (a stolen or joined
+            operator is its plan), it serves ``nid`` by a steal (the steal rule priced the return), and ``nid`` is an
+            ancestor of its next planned operator (waiting would block it)."""
+            if not steal_on:
+                return False
+            desired = llm_model_key(node_specs[nid]) or ""
+            cur = last_model_by_worker.get(wid)
+            if not cur or cur == desired or nid in served.get(wid, ()):
+                return False
+            nxt = next_needed(wid)
+            if nxt is None or nxt == nid or (llm_model_key(node_specs[nxt]) or "") != cur:
+                return False
+            if any(w2 != wid and w.kind == "gpu" and last_model_by_worker.get(w2) == cur for w2, w in worker_by_id.items()):
+                return False  # another GPU holds that model: ``nxt`` is not stranded, that GPU may serve it (steal)
+            return nid not in ancestors(nxt)
 
         def pick_target(nid: str, desired: str | None, planned: tuple) -> str | None:
             """The serving GPU with the least queued work that can take a batch of ``nid`` now. A serving GPU that
@@ -944,7 +1057,7 @@ class MultiProcessGraphProcessor:
             non-holders can take the batch now while a holder is merely at its window, the batch waits for the
             holder unless the remaining work justifies the load by the steal rule (``steal_gain`` vs ``load_cost``)."""
             serving = planned + tuple(stealers_of.get(nid, ()))
-            cands = [w for w in serving if can_take(w, desired)]
+            cands = [w for w in serving if can_take(w, desired) and not evicts_next(w, nid)]
             if not cands:
                 return None
             holders = [w for w in serving if last_model_by_worker.get(w) == desired]
@@ -963,6 +1076,56 @@ class MultiProcessGraphProcessor:
                     best, best_load = wid, load
             return best
 
+        # ---- lineage-ordered dispatch (HALO_LINEAGE=1, halo/lineage.py): None with the switch off, and then nothing
+        # below reads or writes it.
+        lin = None
+        if _lin.lineage_dispatch_on():
+            mem_util = float((self.engine_kwargs or {}).get("gpu_memory_utilization") or 0.9)
+            lin = _lin.LineageDispatch(
+                node_specs, {nid: dependencies.get(nid, ()) for nid in all_nodes},
+                lambda model: _lin.estimate_kv_tokens(model, mem_util))
+            lifespan.mark("lineage_dispatch", role="coordinator", pairs=dict(lin.parent_of))
+
+        lin_out_memo: Dict[str, Tuple[int, float]] = {}
+
+        def lin_out_tokens(nid: str) -> float:
+            """Expected output tokens of operator ``nid``: the mean over its finished instances (re-read when more finished),
+            before any finished the template's ``max_tokens`` or the default estimate; never above ``max_tokens``."""
+            node_n = node_specs[nid]
+            limit = node_n.raw.get("max_tokens") if getattr(node_n, "raw", None) else None
+            done = [i for i in range(len(contexts)) if nid in completed[i]]
+            memo = lin_out_memo.get(nid)
+            if memo is None or memo[0] != len(done):
+                if done:
+                    sample = done[:: max(1, len(done) // 32)]
+                    cpt = _lin.chars_per_token()
+                    est = sum(sum(len(str(contexts[i].get(name, ""))) for name in node_n.outputs) / cpt for i in sample) / len(sample)
+                else:
+                    est = _lin.default_out_tokens()
+                if limit is not None:
+                    est = min(est, float(limit))
+                memo = lin_out_memo[nid] = (len(done), est)
+            return memo[1]
+
+        def lin_prompt(nid: str, idx: int) -> float:
+            node_n = node_specs[nid]
+            return _lin.estimate_prompt_tokens(node_n.system_prompt, node_n.inputs or (), contexts[idx])
+
+        def lin_tokens(nid: str, idx: int) -> float:
+            """Footprint of an instance in flight: its prompt plus half its expected output."""
+            return lin_prompt(nid, idx) + lin_out_tokens(nid) / 2.0
+
+        def lin_finished(nid: str, idx: int) -> bool:
+            """True when instance (``nid``, ``idx``) no longer holds KV: it finished and its prefix waits for no child (every child
+            operator is gone or has completed this instance; a child dispatch also releases it)."""
+            return nid in completed[idx] and all(c not in task_map or c in completed[idx] for c in lin.children_of.get(nid, ()))
+
+        def busy_since(wid: str) -> float | None:
+            """Start of ``wid``'s busy interval, None while a model load of ``wid`` is outstanding: instances dispatched
+            behind a load have not started to run, the seconds of the load are no work done (the acknowledgement of the
+            load moves the mark to its end)."""
+            return None if wid in config_sent else busy_mark.get(wid)
+
         def service_time(nid: str, servers: Sequence[str], now: float) -> float | None:
             """Per-instance service time of ``nid``: measured, else the planner's estimate scaled by the
             measured/planned ratio, but never below what the running batch already shows (a blocking worker
@@ -973,7 +1136,7 @@ class MultiProcessGraphProcessor:
                 return t
             now_t = now
             for g in servers:
-                mark = busy_mark.get(g)
+                mark = busy_since(g)
                 bids = [b for b, o in batch_owner.items() if o == g and batch_node.get(b) == nid]
                 if mark is None or not bids:
                     continue
@@ -990,7 +1153,7 @@ class MultiProcessGraphProcessor:
                 if w == wid and cnt > 0:
                     t = estimator.per_instance(nid, planned_per_instance(nid))
                     total += cnt * (t if t is not None else fallback_t)
-            mark = busy_mark.get(wid)
+            mark = busy_since(wid)
             return max(0.0, total - (now - mark if mark is not None else 0.0)) + max(0.0, loading_until.get(wid, 0.0) - now)
 
         def note_outstanding(wid: str) -> None:
@@ -1011,6 +1174,41 @@ class MultiProcessGraphProcessor:
                 [backlog(g, t, now) for g in servers], [wn_inflight.get((g, nid), 0) > 0 for g in servers]
             )
 
+        def arrival_inflow(nid: str, t: float, now: float) -> tuple | None:
+            """What a GPU that joins ``nid`` can be fed: ``(ready_work, inflow)`` in seconds of work (``ready_work``: the
+            ready undispatched instances; ``inflow``: seconds of work released per second by the upstream operators), or
+            None if it is never starved (everything is ready, or the upstream is not rate limited). Instance i of ``nid``
+            becomes ready when instance i of every operator it depends on is done, so its arrivals cannot outpace the
+            slowest upstream operator that still has work: an LLM operator completes ``len(servers) / t`` instances per
+            second (a CPU operator or one without an estimate is not limited), and an operator that itself waits on
+            upstream work is limited by that too."""
+            n_ready = len(ready.get(nid, ()))
+            movable = remaining_counts.get(nid, 0) - len(in_flight[nid])
+            if movable <= n_ready:
+                return None
+            memo: Dict[str, float] = {}
+
+            def rate(d: str) -> float:
+                if d in memo:
+                    return memo[d]
+                memo[d] = float("inf")  # (cycle guard)
+                val = float("inf")
+                if d in task_map and remaining_counts.get(d, 0) > 0:
+                    node = node_specs.get(d)
+                    if node is not None and is_llm_engine(node.engine):
+                        servers = serving_workers(d)
+                        td = service_time(d, servers, now) if servers else None
+                        if td is not None and td > 0:
+                            val = len(servers) / td
+                    val = min([val] + [rate(x) for x in dependencies.get(d, ()) if x in task_map])
+                memo[d] = val
+                return val
+
+            lam = min((rate(d) for d in dependencies.get(nid, ()) if d in task_map), default=float("inf"))
+            if lam * t >= 1.0:
+                return None
+            return (n_ready * t, lam * t)
+
         def load_worth_it(wid: str, nid: str, holders: Sequence[str]) -> bool:
             """Would ``wid`` loading ``nid``'s model beat waiting for the GPUs ``holders`` that already hold it?
             The steal rule: the finish-time gain of adding a GPU to the holders must exceed the load cost."""
@@ -1019,8 +1217,17 @@ class MultiProcessGraphProcessor:
             if t is None:
                 return False  # no evidence of the work left: wait for the holder
             work = max(0, remaining_counts.get(nid, 0) - len(in_flight[nid])) * t
-            gain = steal_gain([backlog(g, t, now) for g in holders], work, committed_finish(nid, holders, t, now))
-            return gain > margin * load_cost(wid, nid)
+            gain = steal_gain([backlog(g, t, now) for g in holders], work, committed_finish(nid, holders, t, now),
+                              arrival_inflow(nid, t, now))
+            cost = load_cost(wid, nid)
+            cur = last_model_by_worker.get(wid)
+            if steal_on and cur and cur != (llm_model_key(node_specs[nid]) or ""):
+                # leaving the resident model for one the GPU's plan still needs again (A -> B -> A): the way back is part of the price
+                for back in gpu_preload_plan.get(wid, ()):
+                    if back != nid and back in task_map and undispatched_left(back) and (llm_model_key(node_specs[back]) or "") == cur:
+                        cost += model_load_time(back)
+                        break
+            return gain > margin * cost
 
         def note_config(wid: str, model: str) -> bool:
             """Remember a config just sent to ``wid``; returns False if it loads nothing (the worker holds ``model``
@@ -1037,6 +1244,83 @@ class MultiProcessGraphProcessor:
             pending_acks[wid].append(entry)
             return True
 
+        # One rule for when a worker stops being a server of a stolen operator N: only when N has no instance left to
+        # dispatch, or when the worker is about to hold another model than N's (it goes to its own work of another model,
+        # or steals an operator of another model). While it holds N's model and N has instances left it stays a server,
+        # whatever else it does with that model (further steals, own work of the same model, going home), so that those
+        # instances do not fall back to an owner that has switched away and would have to reload.
+        def serve(wid: str, nid: str) -> None:
+            if wid not in stealers_of[nid]:
+                stealers_of[nid].append(wid)
+            if nid not in served.setdefault(wid, []):
+                served[wid].append(nid)
+
+        def release_server(wid: str, nid: str) -> None:
+            """``wid`` stops serving ``nid``; a worker that serves nothing is no thief."""
+            stealers_of[nid] = [x for x in stealers_of.get(nid, []) if x != wid]
+            if nid in served.get(wid, ()):
+                served[wid].remove(nid)
+            if not served.get(wid):
+                served.pop(wid, None)
+                thieves.discard(wid)
+
+        def join_open(nid: str) -> bool:
+            """May a GPU still join ``nid``? Nothing of it is dispatched yet; for the terminal join, which is dispatched in chunks
+            to the GPUs that joined, it is enough that instances are left to dispatch."""
+            if nid == tj_node:
+                return undispatched_left(nid)
+            return remaining_counts.get(nid, 0) >= batch_size and not in_flight[nid]
+
+        def tail_rooms(nid: str, servers: Sequence[str]) -> Dict[str, int]:
+            """Dispatch of the terminal join once GPUs have joined it: each server that can take instances now holds at most one
+            chunk of them (``ceil(batch / (2 x servers))``, at least ``HALO_STEAL_MIN_BATCH``) and is given the next
+            ready instances as its chunk completes, instead of the whole operator waiting until every server is free and being
+            split evenly at once. A GPU that is ready early thereby serves more of the tail than one that is still loading or
+            finishing its branch, with no estimate of the service time. Returns the room (instances) of each server that can take."""
+            desired = llm_model_key(node_specs[nid]) or ""
+            chunk = max(min_shrunk_batch(), -(-batch_size // (2 * max(1, len(servers)))))
+            rooms: Dict[str, int] = {}
+            for g in servers:
+                if not can_take(g, desired):
+                    continue
+                room = chunk - wn_inflight.get((g, nid), 0)
+                if room > 0:
+                    rooms[g] = room
+            return rooms
+
+        def do_join(wid: str, cands: Sequence[str], now: float) -> bool:
+            """Join rule (``steal.join_allowed``): ``wid`` is idle with no planned LLM work left, and an operator among
+            ``cands`` that nothing has been dispatched of yet takes it as one more server (the plan's sharded path: the
+            instances are split over all its GPUs at dispatch) if ``wid`` holds the model no later than the operator's
+            current GPUs would. Returns True if it joined one."""
+            for nid in cands:
+                servers = serving_workers(nid)
+                t = service_time(nid, servers, now) or 0.0
+                owner_ready = [backlog(g, t, now) + load_cost(g, nid) for g in servers]
+                if not join_allowed(load_cost(wid, nid), owner_ready):
+                    continue
+                node = node_specs[nid]
+                desired = llm_model_key(node) or ""
+                cost = load_cost(wid, nid)
+                planned_seq = node_worker.get(nid)
+                planned_seq = tuple(planned_seq) if isinstance(planned_seq, (list, tuple)) else (planned_seq,)
+                node_worker[nid] = planned_seq + (wid,)
+                gpu_preload_plan.setdefault(wid, []).append(nid)
+                joined.add(wid)
+                if last_model_by_worker.get(wid) != desired:
+                    task_queues[wid].put(
+                        TaskMessage(node_id="__CONFIG__", node=None, config=engine_config(task_map[nid].epoch, node, ack_loaded=True))
+                    )
+                    lifespan.mark("config_sent", role="coordinator", worker=wid, model=desired)
+                    if note_config(wid, desired):
+                        loading_until[wid] = now + cost
+                    last_model_by_worker[wid] = desired
+                self.steal_stats["joins"] += 1
+                lifespan.mark("steal_join", role="coordinator", node=nid, to_worker=wid, servers=list(planned_seq),
+                              reason=f"load={cost:.1f}s <= owners_ready={max(owner_ready):.1f}s")
+                return True
+            return False
+
         def try_steals(min_epoch: int | None) -> bool:
             """Let idle GPU workers without planned LLM work take over an operator planned elsewhere.
             Returns True if a steal was decided (the caller then dispatches to the new server)."""
@@ -1045,31 +1329,37 @@ class MultiProcessGraphProcessor:
             for wid, w in worker_by_id.items():
                 if w.kind != "gpu" or worker_inflight_counts.get(wid, 0) > 0 or worker_lock_model.get(wid):
                     continue
+                if wid in joined and plan_work_left(wid):
+                    continue  # it joined an operator whose instances it has yet to take: that is its plan now
                 own_nid: str | None = None
+                home_only: str | None = None  # set: the worker may only take operators of this model (the one it holds)
                 if plan_work_left(wid):
                     if not steal_blocked:
                         continue
                     # Planned work is left, but only waiting on upstream work (no instance ready): the GPU may
                     # steal while it waits, if the gain also pays for returning to its own model. Once per worker: a worker whose
-                    # own work has started to flow (it returned) stays home, so the round trip is never repeated.
-                    if plan_ready(wid) or wid in config_sent or (wid in returned_home and wid not in stealer_node):
+                    # own work has started to flow (it returned) does not leave its model again, so the round trip is never
+                    # repeated; it may still take an operator of its own model while it holds it (no load, no round trip).
+                    if plan_ready(wid) or wid in config_sent:
                         continue  # (a pending load: the worker is not idle yet)
                     own_nid = own_next_node(wid)
-                cur = stealer_node.get(wid)
-                if cur is not None:
-                    if cur in task_map and ready.get(cur):
-                        continue  # still serving it; the dispatch loop hands it work
-                    if not undispatched_left(cur):
-                        stealers_of[cur] = [x for x in stealers_of.get(cur, []) if x != wid]
-                        del stealer_node[wid]
-                        cur = None
+                    if wid in returned_home and wid not in thieves:
+                        home_only = (llm_model_key(node_specs[own_nid]) or "") if own_nid else ""
+                        if not returned_may_take(last_model_by_worker.get(wid), home_only, home_only):
+                            continue
+                if any(c in task_map and ready.get(c) for c in served.get(wid, ())):
+                    continue  # still serving an operator with ready instances; the dispatch loop hands it work
+                for c in list(served.get(wid, ())):
+                    if not undispatched_left(c):
+                        release_server(wid, c)
                         if own_nid is not None:
                             returned_home.add(wid)  # it goes home now (preload) unless a further steal is chosen below
-                    # else: the operator still has instances waiting on upstream work. The thief keeps serving it
-                    # (it holds the model) and is released only for a steal that passes the rule below.
+                # else: an operator may still have instances waiting on upstream work. The thief keeps serving it
+                # (it holds the model) and is released only for a steal of another model that passes the rule below.
                 best: tuple | None = None
                 saw_candidate = False
                 evals: Dict[str, str] = {}
+                join_cands: List[str] = []  # operators this worker may join if no steal passes (see below)
                 for nid in sorted(ready_nonempty, key=lambda n: plan_order.get(n, 0)):
                     node = node_specs.get(nid)
                     if nid not in task_map or not ready.get(nid) or node is None or not is_llm_engine(node.engine):
@@ -1077,13 +1367,25 @@ class MultiProcessGraphProcessor:
                     if min_epoch is not None and barrier_epoch[nid] != min_epoch:
                         continue
                     planned = node_worker.get(nid)
+                    sharded = False
                     if isinstance(planned, (list, tuple)):
-                        if len(planned) != 1:
-                            continue  # sharded over several GPUs: not stolen
-                        planned = planned[0]
+                        sharded = len(planned) != 1  # sharded over several GPUs: not stolen, a GPU may still join it
+                        if wid in planned:
+                            continue
+                        planned = planned[0] if planned else None
                     pw = worker_by_id.get(planned) if planned else None
                     if pw is None or pw.kind != "gpu" or planned == wid or wid in stealers_of.get(nid, ()):
                         continue
+                    if (own_nid is None and not served.get(wid) and not stealers_of.get(nid)
+                            and join_open(nid)
+                            and not load_blocks(wid in config_sent, last_model_by_worker.get(wid), llm_model_key(node) or "")):
+                        join_cands.append(nid)  # nothing of it is dispatched yet: an idle GPU with no plan left may join
+                    if sharded:
+                        continue
+                    if home_only is not None and not returned_may_take(last_model_by_worker.get(wid), home_only, llm_model_key(node) or ""):
+                        continue  # it returned once: no second trip away from its model
+                    if load_blocks(wid in config_sent, last_model_by_worker.get(wid), llm_model_key(node) or ""):
+                        continue  # its outstanding load is of another model: it takes no second one
                     saw_candidate = True
                     servers = serving_workers(nid)
                     t = service_time(nid, servers, now)
@@ -1092,7 +1394,7 @@ class MultiProcessGraphProcessor:
                     movable = remaining_counts.get(nid, 0) - len(in_flight[nid])
                     work = movable * t
                     backs = [backlog(g, t, now) for g in servers]
-                    gain = steal_gain(backs, work, committed_finish(nid, servers, t, now))
+                    gain = steal_gain(backs, work, committed_finish(nid, servers, t, now), arrival_inflow(nid, t, now))
                     cost = load_cost(wid, nid)
                     if own_nid is not None:
                         # the return trip: reload the own model afterwards, unless the thief is already away from it
@@ -1107,6 +1409,22 @@ class MultiProcessGraphProcessor:
                     evals[nid] = f"gain={gain:.1f}s load={cost:.1f}s R={work:.1f}s t={t:.3f}s k={len(servers)}"
                     if gain > margin * cost and (best is None or gain - margin * cost > best[0]):
                         best = (gain - margin * cost, nid, planned, gain, cost, work, len(servers), len(ready[nid]))
+                if (tj_node is not None and own_nid is None and tj_node not in join_cands and tj_node in task_map
+                        and not ready.get(tj_node) and not served.get(wid) and not stealers_of.get(tj_node)
+                        and wid not in (node_worker.get(tj_node) if isinstance(node_worker.get(tj_node), (list, tuple)) else (node_worker.get(tj_node),))
+                        and join_open(tj_node)
+                        and (min_epoch is None or barrier_epoch[tj_node] == min_epoch)
+                        and not load_blocks(wid in config_sent, last_model_by_worker.get(wid), llm_model_key(node_specs[tj_node]) or "")):
+                    join_cands.append(tj_node)  # the terminal join: a draining GPU joins it before it has a ready instance
+                if (best is not None and best[1] in join_cands and self.max_batch_size
+                        and remaining_counts.get(best[1], 0) <= thief_window * self.max_batch_size and load_cost(wid, best[1]) > 0
+                        and do_join(wid, [best[1]], now)):
+                    # The steal that passes is of an operator nothing of which is dispatched yet, and all its instances fit in
+                    # the thief's window: the thief would take the whole operator (one GPU serves what the owner and this GPU
+                    # could share), so this GPU joins it instead (the sharded dispatch splits it). A GPU that holds the model
+                    # already (no load) keeps the steal: it starts at once, a join waits for the sharded dispatch.
+                    did = True
+                    continue
                 if best is None:
                     if saw_candidate:
                         for nid in sorted(evals):  # decline once per (worker, operator)
@@ -1115,15 +1433,17 @@ class MultiProcessGraphProcessor:
                                 self.steal_stats["declined"] += 1
                                 lifespan.mark("steal_declined", role="coordinator", node=nid, to_worker=wid,
                                               reason=evals[nid] + " (gain <= load)")
+                    if do_join(wid, join_cands, now):
+                        did = True
                     continue
                 _, nid, planned, gain, cost, work, k, n_ready = best
-                if cur is not None:
-                    stealers_of[cur] = [x for x in stealers_of.get(cur, []) if x != wid]
-                    del stealer_node[wid]
                 node = node_specs[nid]
                 desired = llm_model_key(node) or ""
-                stealers_of[nid].append(wid)
-                stealer_node[wid] = nid
+                for c in list(served.get(wid, ())):
+                    if (llm_model_key(node_specs[c]) or "") != desired:
+                        release_server(wid, c)  # it changes model: it no longer holds what c needs
+                serve(wid, nid)
+                thieves.add(wid)
                 if last_model_by_worker.get(wid) != desired:
                     task_queues[wid].put(
                         TaskMessage(node_id="__CONFIG__", node=None, config=engine_config(task_map[nid].epoch, node, ack_loaded=True))
@@ -1234,7 +1554,7 @@ class MultiProcessGraphProcessor:
 
         while task_map:
             min_epoch_incomplete = None
-            if self.enforce_epoch_barrier and task_map:
+            if use_barrier and task_map:
                 min_epoch_incomplete = min(
                     (barrier_epoch[nid] for nid in task_map
                      if remaining_counts.get(nid, 0) - len(release_wait.get(nid, ())) > 0),
@@ -1244,12 +1564,22 @@ class MultiProcessGraphProcessor:
             # (they may have been emptied since the last loop iteration).
             ready_nodes = [nid for nid in ready_nonempty if nid in task_map and ready.get(nid)]
             ready_nonempty.intersection_update(ready_nodes)
+            if pf_strict:
+                ready_nodes = [nid for nid in ready_nodes if op_open(nid)]  # operator-level precedence
             if min_epoch_incomplete is not None:
                 ready_nodes = [nid for nid in ready_nodes if barrier_epoch[nid] == min_epoch_incomplete]
             if ready_nodes:
-                ready_heap = [
-                    (task_map[nid].epoch, tool_depth.get(nid, 0), plan_order.get(nid, 0), nid) for nid in ready_nodes
-                ]
+                if lin is None:
+                    ready_heap = [
+                        (task_map[nid].epoch, tool_depth.get(nid, 0), plan_order.get(nid, 0), nid) for nid in ready_nodes
+                    ]
+                else:
+                    # a lineage child sorts right before the position of the root of its chain of still active parents
+                    ready_heap = []
+                    for nid in ready_nodes:
+                        root, steps = lin.rank(nid, undispatched_left, serving_workers)
+                        ready_heap.append((task_map[root].epoch if root in task_map else task_map[nid].epoch,
+                                           tool_depth.get(root, 0), plan_order.get(root, 0), steps, nid))
                 heapq.heapify(ready_heap)
             else:
                 ready_heap = []
@@ -1257,11 +1587,29 @@ class MultiProcessGraphProcessor:
             if steal_blocked:
                 # A thief whose own planned work became ready stops taking stolen batches (it finishes the ones it
                 # holds, no preemption) and returns to its own model: the preload / dispatch below reload it.
-                for wid in [x for x in stealer_node if plan_ready(x)]:
-                    cur = stealer_node.pop(wid)
-                    stealers_of[cur] = [x for x in stealers_of.get(cur, []) if x != wid]
+                # If all of its ready own operators use the model of the stolen operator it needs no reload: it goes
+                # home (normal window, no thief) but stays a server of the stolen operator, whose remaining instances
+                # then go to it (it holds the model) instead of forcing the owner, which may have switched to another
+                # model meanwhile, to reload.
+                for wid in [x for x in thieves if plan_ready(x)]:
+                    thieves.discard(wid)
+                    own_models = [llm_model_key(node_specs[nid]) or "" for nid in gpu_preload_plan.get(wid, ())
+                                  if undispatched_left(nid) and ready.get(nid)]
+                    for cur in list(served.get(wid, ())):
+                        keeps = keeps_serving(llm_model_key(node_specs[cur]) or "", own_models)
+                        if not keeps:
+                            release_server(wid, cur)
+                        lifespan.mark("steal_return", role="coordinator", worker=wid, node=cur, keeps_serving=keeps)
                     returned_home.add(wid)
-                    lifespan.mark("steal_return", role="coordinator", worker=wid, node=cur)
+                for wid in list(served):
+                    # a home server drops an operator that has nothing left to dispatch (and nothing in flight here)
+                    if wid in thieves:
+                        continue  # (a thief releases it when idle, in try_steals)
+                    for cur in list(served[wid]):
+                        if cur not in task_map or (not undispatched_left(cur) and wn_inflight.get((wid, cur), 0) <= 0):
+                            release_server(wid, cur)
+                    if wid in served and not plan_work_left(wid):
+                        thieves.add(wid)  # its own plan is dispatched: nothing but the stolen operators is left, a thief again
 
             # Idle GPU workers pre-load the next planned LLM model after finishing the current one.
             for wid, worker in worker_by_id.items():
@@ -1271,17 +1619,38 @@ class MultiProcessGraphProcessor:
                     continue
                 if worker_lock_model.get(wid):
                     continue
-                if steal_blocked and wid in stealer_node:
+                if steal_blocked and wid in thieves:
                     continue  # a thief keeps the model it serves until the steal logic releases it or its own work is ready
                 plan_nodes = gpu_preload_plan.get(wid, [])
                 if not plan_nodes:
                     continue
+                if pf_strict:
+                    # no preloading: only the first model is loaded ahead (batch start); every later model is loaded by
+                    # the dispatch of the operator that needs it, once that operator is the worker's current one
+                    first = pf_current(wid) if last_model_by_worker.get(wid) is None else None
+                    if first is None:
+                        continue
+                    plan_nodes = [first]
+                    cursor = 0
+                    gpu_preload_cursor[wid] = 0
                 cursor = gpu_preload_cursor.get(wid, 0)
                 while cursor < len(plan_nodes) and (
                     plan_nodes[cursor] not in task_map or (steal_on and not undispatched_left(plan_nodes[cursor]))
                 ):
                     cursor += 1  # with stealing: also past operators whose instances are all dispatched (no model to preload)
                 gpu_preload_cursor[wid] = cursor
+                if served:
+                    # An operator whose remaining instances go to another server that holds its model (a thief or a home
+                    # server; pick_target prefers the holder, and a server leaves only by the rule above) leaves the owner
+                    # nothing to preload for: skip it like an operator that is fully dispatched (the stored cursor stays,
+                    # the owner may need the operator again if the server leaves).
+                    covered = {n for w2, ns in served.items() if w2 != wid for n in ns
+                               if last_model_by_worker.get(w2) == (llm_model_key(node_specs[n]) or "")}
+                    while cursor < len(plan_nodes) and (
+                        plan_nodes[cursor] in covered or plan_nodes[cursor] not in task_map
+                        or not undispatched_left(plan_nodes[cursor])
+                    ):
+                        cursor += 1
                 if cursor >= len(plan_nodes):
                     continue
                 preload_node = plan_nodes[cursor]
@@ -1299,15 +1668,15 @@ class MultiProcessGraphProcessor:
                 )
                 task_queues[wid].put(cfg_msg)
                 lifespan.mark("config_sent", role="coordinator", worker=wid, model=desired_model)
-                if steal_on:
-                    note_config(wid, desired_model)
+                if steal_on and note_config(wid, desired_model):
+                    loading_until[wid] = time.perf_counter() + model_load_time(preload_node)
                 last_model_by_worker[wid] = desired_model
 
             dispatched = False
             auto_held: Set[str] = set()  # GPUs whose free slots are reserved for an earlier-planned operator
 
             while ready_heap:
-                _, _, _, node_id = heapq.heappop(ready_heap)
+                node_id = heapq.heappop(ready_heap)[-1]
                 ready_queue = ready.get(node_id)
                 if not ready_queue:
                     continue
@@ -1315,28 +1684,55 @@ class MultiProcessGraphProcessor:
                     continue
 
                 node = node_specs[node_id]
+                tail_room: Dict[str, int] = {}
                 worker_assignment = node_worker.get(node_id)
                 worker_ids_seq = (
                     tuple(worker_assignment)
                     if isinstance(worker_assignment, (list, tuple))
                     else (worker_assignment,)
                 )
+                if pf_on and node.type != "input":
+                    # plan-faithful: the instances go only to those planned workers on which this is the current operator
+                    worker_ids_seq = tuple(w for w in worker_ids_seq if w is not None and pf_current(w) == node_id)
+                    if not worker_ids_seq:
+                        continue
                 assigned_worker_id = worker_ids_seq[0] if worker_ids_seq else None
                 worker = worker_by_id.get(assigned_worker_id) if assigned_worker_id else None
                 if steal_on and is_llm_engine(node.engine) and worker and worker.kind == "gpu":
                     # GPU dispatch window: keep ready instances in the coordinator while every serving GPU
                     # already has ``window`` micro-batches queued or running (they may still move to another GPU).
                     if len(worker_ids_seq) > 1:
-                        if any(at_window(w) for w in worker_ids_seq):
+                        worker_ids_seq = tuple(w for w in worker_ids_seq if not evicts_next(w, node_id))
+                        if not worker_ids_seq:
+                            continue
+                        assigned_worker_id = worker_ids_seq[0]
+                        worker = worker_by_id.get(assigned_worker_id)
+                    if len(worker_ids_seq) > 1:
+                        if node_id == tj_node and joined & set(worker_ids_seq):
+                            tail_room = tail_rooms(node_id, worker_ids_seq)  # the terminal join with joined servers: chunks, no all-server gate
+                            if not tail_room:
+                                continue
+                            worker_ids_seq = tuple(w for w in worker_ids_seq if w in tail_room)
+                            assigned_worker_id = worker_ids_seq[0]
+                            worker = worker_by_id.get(assigned_worker_id)
+                        elif any(at_window(w) or load_blocks(w in config_sent, last_model_by_worker.get(w), llm_model_key(node) or "") for w in worker_ids_seq):
                             continue
                     else:
                         target = pick_target(node_id, llm_model_key(node) or "", worker_ids_seq)
                         if target is None:
                             continue
+                        if lin is not None and lin.is_child(node_id) and ready_queue:
+                            # a child instance goes to the GPU that ran its parent instance when that GPU can take it
+                            hg = lin.home_of(node_id, ready_queue[0])
+                            if (hg is not None and hg != target and hg in tuple(worker_ids_seq) + tuple(stealers_of.get(node_id, ()))
+                                    and can_take(hg, llm_model_key(node) or "")):
+                                target = hg
                         worker_ids_seq = (target,)
                         assigned_worker_id = target
                         worker = worker_by_id.get(target)
                 batch_limit = self.max_batch_size
+                if tail_room:
+                    batch_limit = sum(tail_room.values()) if batch_limit is None else min(batch_limit, sum(tail_room.values()))
                 if steal_on and batch_limit is not None and stealers_of.get(node_id):
                     # Tail balancing: with fewer than one full batch per serving GPU left (nothing waiting
                     # on upstream work), split the remaining ready instances evenly over the GPUs that can
@@ -1349,7 +1745,7 @@ class MultiProcessGraphProcessor:
                 if auto_on and is_llm_engine(node.engine) and worker and worker.kind == "gpu" and len(worker_ids_seq) == 1:
                     # Fill the engine to its window exactly (the free slots go to this, the earliest-planned ready
                     # operator); wait for a worthwhile number of free slots rather than dispatching dust.
-                    room = (thief_window * self.max_batch_size if assigned_worker_id in stealer_node else auto_cap) - worker_inflight_counts.get(assigned_worker_id, 0)
+                    room = (thief_window * self.max_batch_size if assigned_worker_id in thieves else auto_cap) - worker_inflight_counts.get(assigned_worker_id, 0)
                     if assigned_worker_id in auto_held:
                         continue
                     if room < min(len(ready_queue), auto_room):
@@ -1366,7 +1762,7 @@ class MultiProcessGraphProcessor:
                     # hold rule as the single-GPU case; a GPU without enough room takes no shard of this dispatch.
                     shard_room = {}
                     for w in worker_ids_seq:
-                        cap_w = thief_window * self.max_batch_size if w in stealer_node else auto_cap
+                        cap_w = thief_window * self.max_batch_size if w in thieves else auto_cap
                         room_w = cap_w - worker_inflight_counts.get(w, 0)
                         if w in auto_held:
                             continue
@@ -1384,17 +1780,73 @@ class MultiProcessGraphProcessor:
                     if batch_limit is None or total_room < batch_limit:
                         batch_limit = max(1, total_room)
                         self.auto_stats["trimmed"] += 1
+                if tail_room and len(worker_ids_seq) > 1:
+                    shard_room = {w: (min(shard_room[w], tail_room[w]) if shard_room is not None and w in shard_room else tail_room[w])
+                                  for w in worker_ids_seq}
+                    batch_limit = min(batch_limit, sum(shard_room.values())) if batch_limit is not None else sum(shard_room.values())
+                if (lin is not None and lin.is_parent(node_id) and not lin.is_child(node_id) and is_llm_engine(node.engine) and worker and worker.kind == "gpu"
+                        and ready_queue and any(
+                            c in task_map and undispatched_left(c) and set(serving_workers(c)) & set(serving_workers(node_id))
+                            for c in lin.children_of.get(node_id, ()))):
+                    # lineage limit (halo/lineage.py): a chain's first operator is held back while the instances in
+                    # flight on the GPU already fill what its KV cache can run, if the cost model says the reuse of the
+                    # children's prefixes pays more than the limit costs; a GPU whose cache holds the micro-batch, and an
+                    # idle one, are never held
+                    lin_model = llm_model_key(node) or ""
+                    p0, o0 = lin_prompt(node_id, ready_queue[0]), lin_out_tokens(node_id)
+                    rooms = {w: lin.room(node_id, w, lin_model, p0, o0, len(ready_queue), worker_inflight_counts.get(w, 0), lin_finished)
+                             for w in worker_ids_seq}
+                    if all(r is None for r in rooms.values()):
+                        rooms = {}
+                    rooms = {w: (r if r is not None else 1 << 30) for w, r in rooms.items()}
+                    if not rooms:
+                        pass
+                    elif len(worker_ids_seq) == 1:
+                        if rooms[worker_ids_seq[0]] <= 0:
+                            lin.stats["capped"] += 1
+                            continue
+                        if batch_limit is None or rooms[worker_ids_seq[0]] < batch_limit:
+                            batch_limit = rooms[worker_ids_seq[0]]
+                            lin.stats["capped"] += 1
+                    else:
+                        open_ws = tuple(w for w in worker_ids_seq if rooms[w] > 0)
+                        if not open_ws:
+                            lin.stats["capped"] += 1
+                            continue
+                        shard_room = {w: (min(shard_room[w], rooms[w]) if shard_room is not None else rooms[w]) for w in open_ws
+                                      if shard_room is None or w in shard_room}
+                        if not shard_room:
+                            continue
+                        worker_ids_seq = tuple(w for w in worker_ids_seq if w in shard_room)
+                        assigned_worker_id = worker_ids_seq[0]
+                        worker = worker_by_id.get(assigned_worker_id)
+                        total_room = sum(shard_room.values())
+                        if batch_limit is None or total_room < batch_limit:
+                            batch_limit = max(1, total_room)
+                            lin.stats["capped"] += 1
                 if self.max_tool_inflight is not None and worker and worker.kind != "gpu":
                     budget = self.max_tool_inflight - worker_inflight_counts.get(assigned_worker_id, 0)
                     if budget <= 0:
                         continue  # backpressure: keep the task ready until the backend drains
                     batch_limit = budget if batch_limit is None else min(batch_limit, budget)
                 batch_indices: List[int] = []
+                lin_skipped: List[int] = []
+                lin_pref = None
+                if (lin is not None and lin.is_child(node_id) and len(worker_ids_seq) == 1
+                        and len(serving_workers(node_id)) > 1):
+                    lin_pref = worker_ids_seq[0]  # several GPUs serve this operator: take the instances whose parent ran here
                 while ready_queue and (batch_limit is None or len(batch_indices) < batch_limit):
                     idx = ready_queue.popleft()
                     if idx in in_flight[node_id] or node_id in completed[idx]:
                         continue
+                    if lin_pref is not None:
+                        hg = lin.home_of(node_id, idx)
+                        if hg is not None and hg != lin_pref and hg in serving_workers(node_id) and can_take(hg, llm_model_key(node) or ""):
+                            lin_skipped.append(idx)  # its home GPU can take it: it goes there in the next pass
+                            continue
                     batch_indices.append(idx)
+                for idx in reversed(lin_skipped):
+                    ready_queue.appendleft(idx)
                 if not ready_queue:
                     ready_nonempty.discard(node_id)
 
@@ -1478,8 +1930,8 @@ class MultiProcessGraphProcessor:
                             )
                             task_queues[wid].put(cfg_msg)
                             lifespan.mark("config_sent", role="coordinator", worker=wid, model=desired_model)
-                            if steal_on:
-                                note_config(wid, desired_model)
+                            if steal_on and note_config(wid, desired_model):
+                                loading_until[wid] = time.perf_counter() + model_load_time(node_id)
                             last_model_by_worker[wid] = desired_model
 
                 if len(worker_ids_seq) > 1 and is_llm_engine(node.engine):
@@ -1494,11 +1946,18 @@ class MultiProcessGraphProcessor:
                     for idx in batch_indices:
                         open_wids = [w for w in worker_ids_seq if shard_room is None or len(shards[w]) < shard_room[w]]
                         wid = min(open_wids or worker_ids_seq, key=lambda w: load_est.get(w, 0.0))
+                        if lin is not None:
+                            hg = lin.home_of(node_id, idx)
+                            if hg is not None and hg in open_wids:
+                                wid = hg  # the GPU that ran this instance's parent
                         shards[wid].append(idx)
                         load_est[wid] += 1.0  # optimistic reservation to balance within this dispatch
                     for wid, idxs in shards.items():
                         if not idxs:
                             continue
+                        if lin is not None and (lin.is_parent(node_id) or lin.is_child(node_id)):
+                            lin.note_dispatch(node_id, idxs, wid,
+                                              [lin_tokens(node_id, i) for i in idxs])
                         batch = [slice_context(i) for i in idxs]
                         msg = TaskMessage(
                             node_id=node_id,
@@ -1536,13 +1995,18 @@ class MultiProcessGraphProcessor:
                     dispatched = True
                 else:
                     wid = worker_ids_seq[0]
+                    if (lin is not None and worker and worker.kind == "gpu" and is_llm_engine(node.engine)
+                            and (lin.is_parent(node_id) or lin.is_child(node_id))):
+                        lin.note_dispatch(node_id, batch_indices, wid,
+                                          [lin_tokens(node_id, i) for i in batch_indices])
                     msg = TaskMessage(
                         node_id=node_id,
                         node=node,
                         context_slices=context_batch,
                         context_indices=batch_indices,
                         priority=(
-                            (task.epoch, tool_depth.get(node_id, 0), plan_order.get(node_id, 0))
+                            (cpu_rank.get(node_id, (task.epoch, 0.0))[0], tool_depth.get(node_id, 0),
+                             cpu_rank.get(node_id, (task.epoch, 0.0))[1], plan_order.get(node_id, 0))
                             if worker is None or worker.kind != "gpu"
                             else None
                         ),
@@ -1688,6 +2152,7 @@ class MultiProcessGraphProcessor:
                     len(result.context_indices),
                     now_t - mark_t if mark_t is not None else 0.0,
                     planned_per_instance(node_id),
+                    worker=worker_id if gpu_streams else None,
                 )
                 busy_mark[worker_id] = now_t
 
@@ -1762,6 +2227,9 @@ class MultiProcessGraphProcessor:
                 ready.pop(node_id, None)
                 remaining_counts.pop(node_id, None)
 
+        if lin is not None and not task_map:
+            self.lineage_stats = dict(lin.stats)
+            lifespan.mark("lineage_stats", role="coordinator", **lin.stats)
         if steal_on and not task_map:
             leaked = {
                 "worker_batches": {w: c for w, c in worker_batches.items() if c},
@@ -1828,6 +2296,83 @@ class MultiProcessGraphProcessor:
             fed = fed_depths(nid, {nid})
             result[nid] = min(fed) if fed else depth(nid) + 1
         return result
+
+    def _cpu_task_ranks(self, graph: GraphSpec, task_map: Mapping[str, ExecutionTask],
+                        node_ids: Set[str]) -> Dict[str, tuple[int, float]]:
+        """(epoch, -T) of every non-LLM node, the first and third keys of its CPU priority.
+
+        epoch: the node's planned epoch, lowered to the latest epoch among the LLM parents of an operator it feeds
+        that is the first operator planned on a GPU. The processor loads that GPU's model when the batch starts, so the
+        operator can run as soon as its inputs are ready; an idle GPU costs the planner nothing, so the plan may put
+        the operator, and with it its inputs, one epoch after the epoch they could be served in.
+        T: the planner's cost of the LLM operator the node feeds (the largest if several): within an epoch the inputs
+        of the operator that sets the epoch's max_w T_w are served first. 0 for a node that feeds no LLM operator, and
+        for every node without a planner cost model.
+        """
+        succ: Dict[str, List[str]] = defaultdict(list)
+        pred: Dict[str, List[str]] = defaultdict(list)
+        for edge in graph.edges:
+            if edge.source in graph.nodes and edge.target in graph.nodes:
+                succ[edge.source].append(edge.target)
+                pred[edge.target].append(edge.source)
+
+        def is_llm(nid: str) -> bool:
+            return is_llm_engine(graph.nodes[nid].engine)
+
+        def nearest_llm(start: str, nbrs: Mapping[str, List[str]]) -> Set[str]:
+            # LLM operators reached from ``start`` through non-LLM nodes only
+            out: Set[str] = set()
+            stack, seen = list(nbrs.get(start, ())), {start}
+            while stack:
+                nid = stack.pop()
+                if nid in seen:
+                    continue
+                seen.add(nid)
+                if is_llm(nid):
+                    out.add(nid)
+                else:
+                    stack.extend(nbrs.get(nid, ()))
+            return out
+
+        def gpus(task: ExecutionTask) -> tuple:
+            w = task.worker_id
+            return tuple(str(x) for x in w) if isinstance(w, (list, tuple)) else (str(w),)
+
+        order = {nid: i for i, nid in enumerate(task_map)}
+        first_on_gpu: Dict[str, str] = {}
+        for nid, task in task_map.items():
+            if nid in graph.nodes and is_llm(nid):
+                for w in gpus(task):
+                    cur = first_on_gpu.get(w)
+                    if cur is None or (task.epoch, order[nid]) < (task_map[cur].epoch, order[cur]):
+                        first_on_gpu[w] = nid
+        openers = set(first_on_gpu.values())
+        cm = self.steal_cost_model
+        cost: Dict[str, float] = {}
+
+        def planner_cost(nid: str) -> float:
+            if nid not in cost:
+                val = 0.0
+                if cm is not None:
+                    try:
+                        val = float(cm._exec_cost(graph.nodes[nid], None))
+                    except Exception:
+                        val = 0.0
+                cost[nid] = val
+            return cost[nid]
+
+        ranks: Dict[str, tuple[int, float]] = {}
+        for nid in node_ids:
+            task = task_map.get(nid)
+            if task is None or nid not in graph.nodes or is_llm(nid):
+                continue
+            fed = nearest_llm(nid, succ)
+            epoch = task.epoch
+            for v in fed & openers:
+                parents = [task_map[p].epoch for p in nearest_llm(v, pred) if p in task_map]
+                epoch = min(epoch, max(parents, default=0))
+            ranks[nid] = (epoch, -max((planner_cost(v) for v in fed), default=0.0))
+        return ranks
 
     def _unlock_epoch_dependents(
         self,

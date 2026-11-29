@@ -90,6 +90,8 @@ def main() -> None:
         plan_mode=args.plan_mode,
     )
 
+    # the KV-capacity factor of the cost model needs the micro-batch the engines will hold
+    optimizer.micro_batch = args.max_batch_size
     t0 = time.perf_counter()
     plan = optimizer.build_plan(graph, sample_contexts=contexts[:1], input_query_count=len(queries))
     t1 = time.perf_counter()

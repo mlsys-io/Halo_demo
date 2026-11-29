@@ -10,11 +10,13 @@ import logging
 import os
 import queue
 import threading
+import zlib
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Mapping, Protocol, Sequence
 import time
 
 from . import lifespan
+from . import lineage as _lineage
 from .models import Node
 
 LOGGER = logging.getLogger(__name__)
@@ -216,11 +218,34 @@ def completion_text(prompt: ChatPrompt, completion: Any) -> str:
     """The text Halo parses for one request: ``message.content`` of the chat endpoint (the final channel of a
     harmony generation, the whole text otherwise: no reasoning parser is configured)."""
     if prompt.harmony:
+        from openai_harmony import HarmonyError
         from vllm.entrypoints.harmony_utils import parse_chat_output
 
-        _, content, _ = parse_chat_output(list(completion.token_ids))
+        try:
+            _, content, _ = parse_chat_output(list(completion.token_ids))
+        except HarmonyError as exc:
+            # A malformed message header in the generation (seen: a doubled recipient, ``final to=DB to=DB``). The chat
+            # endpoint has no message for it (vllm serve answers the request with an error); the request gets no content,
+            # as a generation that stops before its final message, and the rest of the batch goes on.
+            LOGGER.warning("harmony parse error, no content for this request: %s", exc)
+            lifespan.mark("harmony_parse_error", error=str(exc)[:200], n_tokens=len(completion.token_ids))
+            return ""
         return (content or "").strip()
     return completion.text.strip()
+
+
+def sampling_seed_base() -> int | None:
+    """``HALO_SAMPLING_SEED``: a fixed base seed for comparisons whose rows must process identical generations (Table 4:
+    every scheduler of a cell runs with the same base). Each request's seed is derived from the base and the prompt's
+    token ids, so a prompt gets the same seed whatever the schedule or batch. Unset (default): vLLM's own randomness."""
+    raw = os.environ.get("HALO_SAMPLING_SEED", "").strip()
+    return int(raw) if raw else None
+
+
+def prompt_seed(base: int, token_ids: Sequence[int]) -> int:
+    """Per-request seed: CRC-32 of the prompt's token ids, started from the base (stable across processes and runs)."""
+    data = b"".join(int(t).to_bytes(4, "little", signed=False) for t in token_ids)
+    return zlib.crc32(data, base & 0xFFFFFFFF) & 0x7FFFFFFF
 
 
 class _SamplingTable:
@@ -239,6 +264,7 @@ class _SamplingTable:
         self._max_model_len = max_model_len
         self._engine_max_len: int | None = None
         self._variants: Dict[Any, Any] = {}
+        self._seed_base = sampling_seed_base()
 
     def set_engine_max_model_len(self, value: Any) -> None:
         """The engine's own ``model_config.max_model_len`` (the value ``vllm serve`` uses for the same model and
@@ -257,6 +283,12 @@ class _SamplingTable:
                 max_len = _serve_max_model_len(self._model, self._max_model_len)
             limits.append(max_len - len(prompt.token_ids))
         limit = min((v for v in limits if v is not None), default=None)
+        if self._seed_base is not None:  # HALO_SAMPLING_SEED: one SamplingParams per request, seeded by its prompt
+            fields = {**defaults, **self._explicit}
+            if limit is not None:
+                fields["max_tokens"] = limit
+            fields["seed"] = prompt_seed(self._seed_base, prompt.token_ids)
+            return self._cls(**fields)
         key = (tuple(sorted(defaults.items())), limit)
         params = self._variants.get(key)
         if params is None:
@@ -926,7 +958,19 @@ def _engine_factory(
             raise ValueError(f"Cannot build {label} engine for node '{node.id}' with engine {node.engine}")
         if not node.model:
             raise ValueError(f"Node '{node.id}' is missing a model name.")
-        return globals()[cls_name](model=node.model, allow_tensor_parallel=allow_tensor_parallel, **engine_kwargs)
+        kwargs = engine_kwargs
+        if engine == "vllm" and _lineage.engine_overrides_active():
+            # the prefix-reuse experiment's switches HALO_KV_CACHE_TOKENS / HALO_PREFIX_CACHING=0 (off by default: ``engine_kwargs`` is used as is)
+            kwargs = _lineage.engine_kwargs_with_overrides(
+                engine_kwargs, lambda override: _serve_max_model_len(node.model, override), model=node.model)
+        built = globals()[cls_name](model=node.model, allow_tensor_parallel=allow_tensor_parallel, **kwargs)
+        if kwargs is not engine_kwargs:
+            lifespan.mark(
+                "kv_cache_config", model=node.model, cap_tokens=_lineage.kv_cache_cap_tokens(),
+                blocks=kwargs.get("num_gpu_blocks_override"), max_model_len=kwargs.get("max_model_len"),
+                prefix_caching=kwargs.get("enable_prefix_caching", True),
+                kv_groups=_lineage.kv_cache_groups(node.model), effective_kv_tokens=_lineage.effective_kv_tokens(built, node.model))
+        return built
 
     return factory
 

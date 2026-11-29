@@ -30,7 +30,7 @@ at most the gain forgone; an accepted one costs a model load on a GPU that would
 from __future__ import annotations
 
 import os
-from typing import Dict, List, Optional, Sequence
+from typing import Callable, Dict, List, Mapping, Optional, Sequence
 
 from .utils import env_flag
 
@@ -94,6 +94,97 @@ def min_shrunk_batch() -> int:
     return _env_int("HALO_STEAL_MIN_BATCH", 8)
 
 
+def keeps_serving(stolen_model: str, own_ready_models: Sequence[str]) -> bool:
+    """A thief whose own planned work became ready goes home. If every ready operator of its own uses the model of the
+    operator it stole, it needs no reload: it stays a server of the stolen operator (it holds the model), so that the
+    operator's remaining instances go to it and not to an owner that may have switched to another model meanwhile."""
+    return bool(own_ready_models) and all(m == stolen_model for m in own_ready_models)
+
+
+def returned_may_take(held_model: str | None, own_model: str, candidate_model: str) -> bool:
+    """A worker that went home once (a thief that returned) does not leave its model again, so the round trip away and
+    back is never repeated. An operator of the model it holds as its own is no trip: it needs no load and no return, so
+    the worker may still take it (its instances would otherwise wait for an owner that has switched to another model)."""
+    return bool(own_model) and held_model == own_model and candidate_model == own_model
+
+
+def load_blocks(pending_load: bool, held_model: str | None, desired_model: str | None) -> bool:
+    """A worker with a model load not yet acknowledged is not idle: it is sent no work of another model (a second
+    ``__CONFIG__`` queues behind the first, which cannot be withdrawn, so the first load would be thrown away unused).
+    Work of the model it is loading goes to it as usual."""
+    return pending_load and held_model != desired_model
+
+
+def join_allowed(joiner_load: float, owner_ready: Sequence[float]) -> bool:
+    """Join rule for an operator the steal test declines. An idle GPU with no planned LLM work left joins an operator N
+    that nothing has been dispatched of yet if it can hold N's model no later than N's current GPUs: ``joiner_load`` is the
+    seconds it needs to load the model, ``owner_ready[g]`` the seconds until GPU g (a planned or earlier joined server of N)
+    can serve N (its committed backlog plus its own load). No estimate of N's service time enters: the joiner brings no new
+    delay, since the operator cannot start before its slowest server is ready anyway, and the instances are shared out at
+    dispatch. The backlogs count only dispatched work, so they underestimate the owners' wait (the conservative direction)."""
+    return bool(owner_ready) and joiner_load <= max(owner_ready)
+
+
+def terminal_join(deps: Mapping[str, Sequence[str]], is_llm: Callable[[str], bool],
+                  gpus: Mapping[str, Sequence[str]]) -> Optional[str]:
+    """The *terminal join* of a plan, or None: the unique LLM operator that no LLM operator follows, if it merges at least two
+    independent upstream LLM branches, each pinned to its own GPU. ``deps`` maps every operator to the operators it depends on
+    (tools included), ``gpus`` an LLM operator to its planned GPUs. The branches are independent when no operator lies on two of
+    them. Every GPU but the sink's own has then finished its planned work before the sink can start, and the sink is the whole tail
+    of the batch (the W7/W7s prefix-reuse templates; the plans of W1-W6 have no such operator)."""
+    llm = [n for n in deps if is_llm(n)]
+    memo: Dict[str, frozenset] = {}
+
+    def parents(n: str) -> frozenset:  # the nearest LLM operators upstream of n (through tools)
+        if n in memo:
+            return memo[n]
+        memo[n] = frozenset()  # (cycle guard)
+        out: set = set()
+        for d in deps.get(n, ()):
+            if d not in deps:
+                continue
+            if is_llm(d):
+                out.add(d)
+            else:
+                out |= parents(d)
+        memo[n] = frozenset(out)
+        return memo[n]
+
+    par = {n: parents(n) for n in llm}
+    inner = set().union(*par.values()) if par else set()
+    sinks = [n for n in llm if n not in inner]
+    if len(sinks) != 1:
+        return None
+    sink = sinks[0]
+    heads = sorted(par[sink])
+    if len(heads) < 2:
+        return None
+    homes = []
+    for h in heads:
+        g = list(gpus.get(h, ()))
+        if len(g) != 1:
+            return None
+        homes.append(g[0])
+    if len(set(homes)) != len(homes):
+        return None
+
+    def ancestors(n: str) -> set:
+        seen, stack = {n}, [n]
+        while stack:
+            for q in par.get(stack.pop(), ()):
+                if q not in seen:
+                    seen.add(q)
+                    stack.append(q)
+        return seen
+
+    branches = [ancestors(h) for h in heads]
+    for i in range(len(branches)):
+        for j in range(i + 1, len(branches)):
+            if branches[i] & branches[j]:
+                return None
+    return sink
+
+
 def finish_time(backlogs: Sequence[float], work: float) -> float:
     """Smallest T with ``sum(max(0, T - b) for b in backlogs) >= work`` (water filling)."""
     if work <= 0:
@@ -128,14 +219,46 @@ def committed_floor(backlogs: Sequence[float], holds_inflight: Sequence[bool]) -
     return max((b for b, held in zip(backlogs, holds_inflight) if held), default=0.0)
 
 
-def steal_gain(backlogs: Sequence[float], work: float, committed: float = 0.0) -> float:
+def fed_finish_time(backlogs: Sequence[float], work: float, ready_work: float, inflow: float) -> float:
+    """Like ``finish_time(backlogs + [0], work)`` for a new GPU that can only be *fed* what has been released: by time
+    T it can have been given ``ready_work`` seconds of ready work plus ``inflow`` seconds of work per second of arrivals
+    (instances that become ready as the operator's upstream completes), so its capacity by T is
+    ``min(T, ready_work + inflow * T)``. Smallest T with ``sum(max(0, T - b)) + capacity(T) >= work``."""
+    if work <= 0 or inflow >= 1.0 or ready_work >= work:
+        return finish_time(list(backlogs) + [0.0], work)
+    hi = finish_time(backlogs, work)  # without the new GPU: an upper bound
+    if hi == float("inf"):
+        hi = work + ready_work + 1.0
+
+    def have(T: float) -> float:
+        return sum(max(0.0, T - b) for b in backlogs) + min(T, ready_work + inflow * T)
+
+    lo = 0.0
+    for _ in range(60):
+        mid = (lo + hi) / 2.0
+        if have(mid) >= work:
+            hi = mid
+        else:
+            lo = mid
+    return hi
+
+
+def steal_gain(backlogs: Sequence[float], work: float, committed: float = 0.0,
+               feed: Optional[tuple] = None) -> float:
     """T0 - T1: the reduction of the operator's completion time when a GPU with no backlog joins ``backlogs``.
 
     ``committed`` is a lower bound on when the operator's already-dispatched instances finish: the coordinator passes
     ``committed_floor``, the whole backlog of every GPU that holds in-flight instances of the operator (work queued
     ahead of them counts, since the coordinator does not track queue positions). A thief takes only undispatched
-    instances, so it cannot bring the completion time below ``committed``."""
-    return completion_time(backlogs, work, committed) - completion_time(list(backlogs) + [0.0], work, committed)
+    instances, so it cannot bring the completion time below ``committed``.
+
+    ``feed = (ready_work, inflow)`` (see ``fed_finish_time``) limits the new GPU to the work released to it: ready
+    instances plus the arrivals the upstream operators allow. None (or an inflow of 1 or more, or all work ready)
+    means it can take any share at once."""
+    t0 = completion_time(backlogs, work, committed)
+    if feed is None:
+        return t0 - completion_time(list(backlogs) + [0.0], work, committed)
+    return t0 - max(committed, fed_finish_time(backlogs, work, feed[0], feed[1]))
 
 
 class ServiceEstimator:
@@ -152,10 +275,27 @@ class ServiceEstimator:
         self.measured_done = 0.0
         self.loads: Dict[str, List[float]] = {}  # steady-state loads (not a worker's first)
         self.first_loads: Dict[str, List[float]] = {}  # a worker's first load also covers its start-up
+        self.seen_streamed: set = set()  # (worker, node) pairs whose first result message was already seen
+        self.streamed: set = set()  # nodes measured on a streaming worker
 
-    def note_results(self, node_id: str, count: int, busy_s: float, planned_per_inst: Optional[float]) -> None:
+    # A streaming engine holds many instances at once, so its first result message of an operator arrives
+    # after about one request latency, not after one instance's share of the throughput. That message
+    # (busy time = the wait since the work started) is excluded from the measurement; the instances
+    # completed after it measure the completion rate. The rate counts once ``MIN_RATE_SAMPLES``
+    # instances are behind it, before that the planner's estimate stands in.
+    MIN_RATE_SAMPLES = 8
+
+    def note_results(self, node_id: str, count: int, busy_s: float, planned_per_inst: Optional[float],
+                     worker: Optional[str] = None) -> None:
+        """``worker`` is given for a streaming GPU worker (results arrive one request at a time); a
+        blocking worker reports whole micro-batches, busy/count is a throughput from the start."""
         if count <= 0:
             return
+        if worker is not None:
+            self.streamed.add(node_id)
+            if (worker, node_id) not in self.seen_streamed:
+                self.seen_streamed.add((worker, node_id))
+                return
         self.busy_s[node_id] = self.busy_s.get(node_id, 0.0) + max(0.0, busy_s)
         self.done[node_id] = self.done.get(node_id, 0) + count
         if planned_per_inst and planned_per_inst > 0:
@@ -169,6 +309,8 @@ class ServiceEstimator:
     def measured_per_instance(self, node_id: str) -> Optional[float]:
         n = self.done.get(node_id, 0)
         if n <= 0 or self.busy_s.get(node_id, 0.0) <= 0:
+            return None
+        if node_id in self.streamed and n < self.MIN_RATE_SAMPLES:
             return None
         return self.busy_s[node_id] / n
 

@@ -1575,7 +1575,12 @@ class VLLMNodeExecutor(_BaseExecutor):
                 value = context[name]
                 label = value.get("query", "unknown") if isinstance(value, Mapping) else "unknown"
                 blocks.append(f"[DB::{label}]\n{self._serialize_db_result(value, serialize_cache=serialize_cache)}")
-        return render_chat_prompt(node.model, system, "\n\n".join(blocks))
+        prompt = render_chat_prompt(node.model, system, "\n\n".join(blocks))
+        node_max_tokens = node.raw.get("max_tokens")  # optional template key (none of W1-W6, W+ has it): the operator's token limit
+        if node_max_tokens is not None:
+            limit = int(node_max_tokens)
+            prompt.sampling["max_tokens"] = min(limit, prompt.sampling.get("max_tokens", limit))
+        return prompt
 
     def _render_prompt_value(self, value: Any) -> str:
         """An ``[Input::name]`` value as the baselines render it: a mapping with ``rows`` is trimmed like a SQL result."""

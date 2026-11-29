@@ -850,6 +850,14 @@ def build_continuous_milp_plan(
         cpu_workers = [wid for wid in worker_ids if workers[wid].kind != "gpu"]
         if not cpu_workers:
             cpu_workers = list(worker_ids)
+
+        def _cpu_worker(nid: str, idx: int) -> str:
+            # CPU tasks are not MILP variables: they are spread over the workers the optimizer allows for them
+            # (``node_worker_options``: the DB / HTTP class isolation of GraphOptimizer._node_worker_options), as
+            # every other scheduler's plan does, so the oracle solves the same problem as the DP.
+            allowed = [w for w in (node_worker_options or {}).get(nid, ()) if w in cpu_workers] or cpu_workers
+            return allowed[idx % len(allowed)]
+
         db_topo_order = (
             topological_order(full_deps, nodes=db_node_ids_all) if db_node_ids_all else []
         )
@@ -885,7 +893,7 @@ def build_continuous_milp_plan(
             )
             cpu_nodes = _order_cpu_nodes_by_parent_depth(cpu_nodes, gpu_depths, graph)
             for idx, nid in enumerate(cpu_nodes):
-                wid = cpu_workers[idx % len(cpu_workers)] if cpu_workers else worker_ids[0]
+                wid = _cpu_worker(nid, idx)
                 tasks.append(
                     ExecutionTask(
                         node_id=nid,
@@ -912,7 +920,7 @@ def build_continuous_milp_plan(
                 pending_db.clear()
             cpu_nodes = _order_cpu_nodes_by_parent_depth(cpu_nodes, {}, graph)
             for idx, nid in enumerate(cpu_nodes):
-                wid = cpu_workers[idx % len(cpu_workers)] if cpu_workers else worker_ids[0]
+                wid = _cpu_worker(nid, idx)
                 tasks.append(
                     ExecutionTask(
                         node_id=nid,

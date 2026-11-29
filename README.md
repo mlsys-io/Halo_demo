@@ -181,7 +181,12 @@ The cost model's constants can be overridden the same way: the model-load time i
 15.8 s and 0.70 s per billion parameters, measured on H200 GPUs; a first load on an
 empty GPU costs `HALO_COST_MODEL_INIT_FIRST_FACTOR` = 0.5 of that), and `HALO_RHO`
 (0.9) discounts an LLM operator that runs right after its parent on the worker that
-holds its model. `scripts/batch_inference.py` runs a template end to end with these
+holds its model. The planner estimates an LLM operator's inference time as
+`(a * |m| + b * N) * kappa`, with `a` = 0.5 s per billion parameters and `b` = 0.11 s per
+query fitted on H200 GPUs, and `kappa` >= 1 the slowdown once the engine's KV cache
+cannot hold the micro-batch (1 otherwise; `halo/costmodel.py`). SQL `EXPLAIN` costs are
+converted to seconds with one scale factor per database (`SQL_SCALE_BY_DB` in
+`halo/optimizer.py`). These constants are calibrated per machine. `scripts/batch_inference.py` runs a template end to end with these
 settings (`--max-batch-size 256 --db-concurrency 64` by default).
 
 `build_plan` (planning) runs on CPU; `run_batch` (execution) needs the GPUs and

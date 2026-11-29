@@ -37,6 +37,10 @@ def _read_int_env_or(default: int, name: str) -> int:
         return int(default)
 
 
+def _no_discount(_window, _choice) -> float:
+    return 1.0
+
+
 def plan_base_cost(choice: QueryPlanChoice, raw_cost_scale: float) -> float:
     """The one SQL base-cost conversion: EXPLAIN ``raw_cost`` x scale, floored at 0.05 s; else the choice's
     ``cost``; else 1.0. Used by the DP search, its lower bound and the Rust payload."""
@@ -90,7 +94,7 @@ class DPSolver:
         worker_ids: Tuple[str, ...],
         plan_choices: Mapping[tuple[str, str], Sequence[QueryPlanChoice]],
         exec_cost_fn,
-        cache_multiplier_fn: Callable[[Tuple[QuerySignature, ...], QueryPlanChoice], float],
+        cache_multiplier_fn: Callable[[Tuple[QuerySignature, ...], QueryPlanChoice], float] | None = None,
         # Config object preferred. The legacy ``cpu_load_cost_weight=...``
         # style kwargs below stay for back-compat with existing callers
         # (GraphOptimizer, tests, microbenches).
@@ -122,6 +126,12 @@ class DPSolver:
         debug_every: int | None = None,
         prefer_rust: bool | None = None,
     ) -> None:
+        # No SQL buffer-cache discount unless a caller supplies one: GraphOptimizer does not (the planning EXPLAIN carries no
+        # buffer statistics, so its discount never fired). Without a discount the bound's floor is 1.
+        if cache_multiplier_fn is None:
+            cache_multiplier_fn = _no_discount
+            if cache_multiplier_floor is None:
+                cache_multiplier_floor = 1.0
         self.graph = graph
         self.dependencies = dependencies
         self.workers = workers
