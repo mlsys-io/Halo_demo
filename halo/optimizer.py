@@ -209,10 +209,11 @@ class GraphOptimizer:
         # the pre-calibration plans. Full price (1.0) matches the measured initial loads better
         # (13.1 + 0.99|m| with three GPUs loading at once) but changes the W1/W3/W5 plans.
         self._model_init_first_factor = _env_float("HALO_COST_MODEL_INIT_FIRST_FACTOR", 0.5)
-        # T_infer = (a |m| + b N) kappa_v. The planner (epoch DP, MILP oracle) uses a = 0.5, b = 0.11, the least-squares fit of
-        # the measured per-instance busy time of the LLM operators (87 template x N configurations on the paper's testbed).
-        # The greedy (HEFT) baseline, the runtime steal rule and the CPU dispatch priority keep a = 0.25, b = 0.15
-        # (``_exec_cost``), the constants they were evaluated with.
+        # T_infer = (a |m| + b N) kappa_v. The planners (epoch DP, MILP oracle, and the greedy HEFT baseline) use a = 0.5,
+        # b = 0.11, the least-squares fit of the measured per-instance busy time of the LLM operators (87 template x N
+        # configurations on the paper's testbed). HEFT's plans do not depend on a and b: the inference term is the same on
+        # every GPU, so it cancels when the greedy compares workers. The runtime steal rule and the CPU dispatch priority
+        # keep a = 0.25, b = 0.15 (``_exec_cost``), the constants they were evaluated with.
         self._plan_a = _env_float("HALO_COST_LLM_BASE_SEC_PER_B", 0.5)
         self._plan_b = _env_float("HALO_COST_LLM_INPUT_SEC", 0.11)
         self._llm_base_sec_per_b = _env_float("HALO_COST_LLM_BASE_SEC_PER_B", 0.25)
@@ -729,8 +730,9 @@ class GraphOptimizer:
         return self._db_input_sec * n_eff
 
     def _planner_exec_cost(self, node: Node, worker: Worker) -> float:
-        """Execution cost of the epoch DP and the MILP oracle: an LLM operator costs T_infer = (a |m| + b N) kappa_v with the
-        calibrated a, b (paper Table 3); every other engine costs what ``_exec_cost`` says."""
+        """Execution cost of the planners (epoch DP, MILP oracle, greedy HEFT baseline): an LLM operator costs
+        T_infer = (a |m| + b N) kappa_v with the calibrated a, b (paper Table 3); every other engine costs what
+        ``_exec_cost`` says."""
         if not is_llm_engine(node.engine):
             return self._exec_cost(node, worker)
         active = getattr(self, "_node_activity", {}).get(node.id, 1.0)
@@ -747,8 +749,8 @@ class GraphOptimizer:
         return cm
 
     def _greedy_score(self, node: Node, worker: Worker, load: int, last_model: str | None) -> float:
-        """Greedy scheduler score: execution cost + switch cost + load cost."""
-        exec_cost = self._exec_cost(node, worker)
+        """Greedy (HEFT) score: execution cost with the planners' calibrated constants + model-switch cost + load."""
+        exec_cost = self._planner_exec_cost(node, worker)
         switch_cost = self._model_init_cost(node, last_model)
         load_cost = 2.0 * max(0, load)
         return exec_cost + switch_cost + load_cost
